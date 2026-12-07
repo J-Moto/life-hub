@@ -450,6 +450,55 @@ describe("Refresh", () => {
     expect(providers.calls).toHaveLength(1);
   });
 
+  it("a refreshed token is not saved over a newer connection", async () => {
+    const newer = connection({ accessToken: "google-access-newer", refreshToken: "google-refresh-newer", connectedAt: T0 });
+    await put(connection({ expiresAt: T0 - 1 }));
+    // Another connect completes (say, on a second device) while this record's refresh is on its way.
+    providers.answer(GOOGLE_TOKEN_URL, async () => {
+      await put(newer);
+      return googleRefreshed();
+    });
+
+    // Google's answer is good, so this request carries on with it. The newer connection is not touched.
+    expect(await googleAccessToken(hubEnv(), T0)).toBe("google-access-two");
+    expect(await stored()).toEqual(newer);
+    expect(providers.calls).toHaveLength(1);
+  });
+
+  it("a refreshed token is not written back when the record is gone or can't be read any more", async () => {
+    const changes: { label: string; change: () => Promise<void>; after: string | null }[] = [
+      // Disconnect lands while the refresh is on its way: the record must not come back.
+      { label: "gone", change: () => env.TOKENS.delete("oauth:google"), after: null },
+      { label: "unreadable", change: () => env.TOKENS.put("oauth:google", "v1.garbage.garbage"), after: "v1.garbage.garbage" },
+    ];
+    for (const { label, change, after } of changes) {
+      await put(connection({ expiresAt: T0 - 1 }));
+      providers.answer(GOOGLE_TOKEN_URL, async () => {
+        await change();
+        return googleRefreshed();
+      });
+      expect(await googleAccessToken(hubEnv(), T0), label).toBe("google-access-two");
+      expect(await env.TOKENS.get("oauth:google"), label).toBe(after);
+    }
+  });
+
+  it("a refreshed token is handed back unsaved when the record can't be read again", async () => {
+    const expired = connection({ expiresAt: T0 - 1 });
+    await put(expired);
+    providers.answer(GOOGLE_TOKEN_URL, googleRefreshed());
+    // The first read works; the read before the save fails (say, a 429).
+    let reads = 0;
+    const kv = {
+      get: (key: string) => (++reads > 1 ? Promise.reject(new Error("KV get failed")) : env.TOKENS.get(key)),
+      put: (key: string, value: string, options?: KVNamespacePutOptions) => env.TOKENS.put(key, value, options),
+      delete: (key: string) => env.TOKENS.delete(key),
+    } as unknown as KVNamespace;
+
+    expect(await googleAccessToken(hubEnv({ TOKENS: kv }), T0)).toBe("google-access-two");
+    // Whether this is still the same connection is not known, so nothing was written.
+    expect(await stored()).toEqual(expired);
+  });
+
   it("invalid_grant re-reads once and deletes only the same connection, then answers not_connected", async () => {
     await put(connection({ expiresAt: T0 - 1 }));
     providers.answer(GOOGLE_TOKEN_URL, oauthError("invalid_grant"));

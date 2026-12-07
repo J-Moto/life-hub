@@ -132,6 +132,20 @@ export class TokenStore {
   }
 
   /**
+   * For a token a refresh returned (G5). Re-reads the record and saves `token` only if the
+   * record is still the connection made at `token.connectedAt`. A newer connection is left as
+   * it is, and a record that is gone (Disconnect) or can't be read is never brought back.
+   * Returns whether it saved. KV can't compare and write in one step, so a change that lands
+   * between the two can still be written over (accepted, G6c).
+   */
+  async putIfSameConnection(provider: Provider, token: StoredToken): Promise<boolean> {
+    const current = await this.get(provider);
+    if (!current || current.connectedAt !== token.connectedAt) return false;
+    await this.put(provider, token);
+    return true;
+  }
+
+  /**
    * For a connection the provider has refused (G5). Re-reads the record: if it is still the
    * connection made at `connectedAt`, it is deleted and null comes back. If a newer connection
    * has replaced it, that one is left alone and handed back. KV can't compare and delete in

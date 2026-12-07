@@ -117,6 +117,33 @@ describe("TokenStore", () => {
     expect(await store.deleteIfSameConnection("google", 1000)).toBeNull();
   });
 
+  it("saves over the record when it is still the same connection", async () => {
+    const store = new TokenStore(env.TOKENS, await importKey(randomKeyB64()));
+    await store.put("google", sample);
+    const refreshed = { ...sample, accessToken: "access-refreshed", expiresAt: 456 };
+    expect(await store.putIfSameConnection("google", refreshed)).toBe(true);
+    expect(await store.get("google")).toEqual(refreshed);
+  });
+
+  it("does not save over a newer connection, a missing record or one that can't be read", async () => {
+    const store = new TokenStore(env.TOKENS, await importKey(randomKeyB64()));
+    const refreshed = { ...sample, accessToken: "access-refreshed", expiresAt: 456 };
+
+    const newer = { ...sample, accessToken: "access-newer", connectedAt: 2000 };
+    await store.put("google", newer);
+    expect(await store.putIfSameConnection("google", refreshed)).toBe(false);
+    expect(await store.get("google")).toEqual(newer);
+
+    // A record that was deleted (Disconnect) is never brought back.
+    await store.delete("google");
+    expect(await store.putIfSameConnection("google", refreshed)).toBe(false);
+    expect(await env.TOKENS.get("oauth:google")).toBeNull();
+
+    await env.TOKENS.put("oauth:google", "v1.garbage.garbage");
+    expect(await store.putIfSameConnection("google", refreshed)).toBe(false);
+    expect(await env.TOKENS.get("oauth:google")).toBe("v1.garbage.garbage");
+  });
+
   it("finds and deletes a record without the key", async () => {
     // Disconnect has to remove a record even when the key is missing or has changed (G1).
     expect(await tokenRecordExists(env.TOKENS, "google")).toBe(false);

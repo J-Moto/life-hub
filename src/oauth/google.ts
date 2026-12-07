@@ -181,8 +181,9 @@ const isFresh = (token: StoredToken, now: number): boolean =>
 
 /**
  * Refreshes `token` and saves the result. Two requests may do this at once: each gets a
- * valid access token and the last one saved wins (G6c). A save that fails does not fail the
- * request: the new access token is handed back all the same (G5).
+ * valid access token and the last one saved wins (G6c). The save is skipped when the record
+ * is no longer this connection (re-read first), and a save that fails does not fail the
+ * request: either way the new access token is handed back (G5).
  *
  * On `invalid_grant` the record is re-read once. If it is still this connection, it is
  * deleted and the answer is `not_connected`. If a newer connection has replaced it, that
@@ -201,7 +202,10 @@ async function refreshAndSave(
   const grant = await refreshGoogleToken(client, token.refreshToken, now);
   if (grant !== "invalid_grant") {
     try {
-      await store.put("google", {
+      // Saved only if the record is still this connection. A reconnect or a Disconnect may
+      // have landed while Google was answering: a newer connection is not written over, and
+      // a deleted record is not brought back.
+      await store.putIfSameConnection("google", {
         ...token,
         accessToken: grant.accessToken,
         expiresAt: grant.expiresAt,
@@ -210,11 +214,12 @@ async function refreshAndSave(
         scope: grant.scope ?? token.scope,
       });
     } catch (e) {
-      // Google's answer is good whether or not KV took it (say, a 429). The request carries
-      // on with the token, the record is as it was, and the next request refreshes again.
-      // The error's name only: messages can hold addresses.
+      // Google's answer is good whether or not KV took it (say, a 429 on the re-read or on
+      // the write). The request carries on with the token, the record is as it was, and the
+      // next request refreshes again. The error's name only: messages can hold addresses.
       console.warn("google_token_save_failed", e instanceof Error ? e.name : "unknown");
     }
+    // Handed back whether or not it was saved: Google issued it a moment ago.
     return grant.accessToken;
   }
 
