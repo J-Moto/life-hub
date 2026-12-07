@@ -4,6 +4,9 @@ import { classify, setupOutcome, setupResultText } from "./hub-logic.js";
 
 const note = document.getElementById("note");
 
+/** How long after being sent to a sign-in page the page counts as "never left" (ms). */
+const STILL_HERE_MS = 5000;
+
 // The OAuth callback sends the owner back here with one fixed word in the address. Show its
 // fixed text, then take the word out of the address bar.
 const resultText = setupResultText(location.search);
@@ -44,10 +47,15 @@ for (const section of document.querySelectorAll("section[data-provider]")) {
       control.disabled = true;
       const out = setupOutcome(action, provider, await post(`/setup/${action}/${provider}`));
 
-      // Off to the provider's sign-in page. The button stays off until the page is left
-      // (and comes back on if the browser later restores this page: see `pageshow` below).
+      // Off to the provider's sign-in page. The button stays off while the page is being
+      // left (and comes back on if the browser later restores this page: see `pageshow`
+      // below). If the browser never leaves (the navigation was stopped, or went nowhere),
+      // the button comes back on after a few seconds, so the owner can press it again.
       if (out.goTo) {
         location.assign(out.goTo);
+        setTimeout(() => {
+          control.disabled = false;
+        }, STILL_HERE_MS);
         return;
       }
       control.disabled = false;

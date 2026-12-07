@@ -75,6 +75,7 @@ const answer = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -93,6 +94,22 @@ describe("setup page script", () => {
     page.pageshow(true);
     expect(page.connect.disabled).toBe(false);
     expect(page.disconnect.disabled).toBe(false);
+  });
+
+  it("Connect comes back on after 5 seconds when the browser never left for the sign-in page", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(answer({ url: SIGN_IN }));
+    const page = await loadSetupPage();
+    vi.useFakeTimers();
+
+    await page.connect.press();
+    expect(page.location.assign).toHaveBeenCalledWith(SIGN_IN);
+    // Still off while the browser may be on its way to Google.
+    vi.advanceTimersByTime(4999);
+    expect(page.connect.disabled).toBe(true);
+
+    // The page is still here (this stand-in never navigates): the owner can press again.
+    vi.advanceTimersByTime(1);
+    expect(page.connect.disabled).toBe(false);
   });
 
   it("an ordinary page load does not switch a button back on while its request is running", async () => {
