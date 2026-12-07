@@ -1403,12 +1403,23 @@ describe("Setup page", () => {
     expect(await page()).not.toContain("Connections are made on the deployed hub.");
   });
 
-  it("is a GET only", async () => {
+  it("answers a HEAD with the page's status and headers, and no page", async () => {
+    await (await tokenStore()).put("google", connection());
+    const stored = await env.TOKENS.get("oauth:google");
+    const viaHead = await routeRequest(new Request(`${HUB}/setup`, { method: "HEAD" }), hubEnv(), OWNER);
+    expect(viaHead.status).toBe(200);
+    expect(viaHead.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(viaHead.headers.get("Cache-Control")).toBe("no-store");
+    expect(await viaHead.text()).toBe("");
+    // Like the GET, it changes nothing.
+    expect(await env.TOKENS.get("oauth:google")).toBe(stored);
+    expect(providers.calls).toEqual([]);
+  });
+
+  it("is a GET or a HEAD only", async () => {
     const viaPost = await post("/setup");
     expect(viaPost.status).toBe(405);
-    expect(viaPost.headers.get("Allow")).toBe("GET");
-    const viaHead = await routeRequest(new Request(`${HUB}/setup`, { method: "HEAD" }), hubEnv(), OWNER);
-    expect(viaHead.status).toBe(405);
+    expect(viaPost.headers.get("Allow")).toBe("GET, HEAD");
 
     // The method is the answer whatever the POST carries: a body that is not JSON is still a 405.
     for (const [label, headers, body] of [
@@ -1418,7 +1429,7 @@ describe("Setup page", () => {
     ] as const) {
       const res = await post("/setup", hubEnv(), { headers, body });
       expect(res.status, label).toBe(405);
-      expect(res.headers.get("Allow"), label).toBe("GET");
+      expect(res.headers.get("Allow"), label).toBe("GET, HEAD");
     }
     // A POST from another site is still refused as that, before anything else.
     const crossSite = await post("/setup", hubEnv(), { headers: { Origin: "https://evil.example", "Content-Type": "text/plain" } });

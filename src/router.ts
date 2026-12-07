@@ -158,42 +158,56 @@ const CALLBACK_ROUTE = /^\/oauth\/(ticktick|google)\/callback$/;
 const methodNotAllowed = (allow: string): Response =>
   new Response("Method not allowed", { status: 405, headers: { Allow: allow } });
 
-/** The two connection routes that are a GET and nothing else: the setup page and the callback. */
-const isGetOnlyRoute = (pathname: string): boolean => pathname === "/setup" || CALLBACK_ROUTE.test(pathname);
+/** A connection route that is never a POST: the setup page, or a provider's callback. */
+type GetOnlyRoute = { kind: "setup" } | { kind: "callback"; provider: Provider };
 
 /**
- * The connection routes (`/setup*` and `/oauth/*`), or null for any other path. A path under
- * them that is not a route is a 404 here: it never falls through to the static files.
+ * The one place that names the GET-only connection routes. `routeRequest` uses it twice:
+ * to ask no JSON body of a POST to one, and to hand the request to `routeGetOnly`.
  */
-async function routeSetup(
+function matchGetOnlyRoute(pathname: string): GetOnlyRoute | null {
+  if (pathname === "/setup") return { kind: "setup" };
+  const callbackFrom = pathname.match(CALLBACK_ROUTE);
+  return callbackFrom ? { kind: "callback", provider: callbackFrom[1] as Provider } : null;
+}
+
+/** Answers a GET-only route: the method decides, and nothing reads a body. */
+async function routeGetOnly(route: GetOnlyRoute, request: Request, env: Env, access: VerifiedAccess): Promise<Response> {
+  const method = request.method;
+  if (route.kind === "setup") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+    const page = await setupPage(env, access);
+    // The page only reads, so a HEAD is answered like the GET, without the page itself.
+    return method === "HEAD" ? new Response(null, { status: page.status, headers: page.headers }) : page;
+  }
+
+  // The one GET that writes, so it is routed by name and by method: a HEAD does not run it.
+  // Its checks are G6b's (state, cookie, Access email), inside `oauthCallback`.
+  if (method !== "GET") return methodNotAllowed("GET");
+  return oauthCallback(request, env, access, route.provider);
+}
+
+/**
+ * Connect and disconnect, or null for a path outside `/setup/` and `/oauth/`. A path under
+ * them that is not a route is a 404 here: it never falls through to the static files. The
+ * GET-only routes (`matchGetOnlyRoute`) are answered before this is asked.
+ */
+async function routeSetupAction(
   request: Request,
   pathname: string,
   body: Record<string, unknown> | null,
   env: Env,
   access: VerifiedAccess,
 ): Promise<Response | null> {
-  if (pathname === "/setup") {
-    return request.method === "GET" ? setupPage(env, access) : methodNotAllowed("GET");
-  }
   if (!pathname.startsWith("/setup/") && !pathname.startsWith("/oauth/")) return null;
 
   const action = pathname.match(SETUP_ACTION_ROUTE);
-  if (action) {
-    // `body` is set only for a POST that passed the same-origin and JSON checks below.
-    if (!body) return methodNotAllowed("POST");
-    const provider = action[2] as Provider;
-    return action[1] === "connect" ? connect(request, env, access, provider) : disconnect(env, provider);
-  }
+  if (!action) return json({ error: "not_found" }, 404);
 
-  // The one GET that writes, so it is routed by name and by method: a HEAD does not run it.
-  // Its checks are G6b's (state, cookie, Access email), inside `oauthCallback`.
-  const callbackFrom = pathname.match(CALLBACK_ROUTE);
-  if (callbackFrom) {
-    if (request.method !== "GET") return methodNotAllowed("GET");
-    return oauthCallback(request, env, access, callbackFrom[1] as Provider);
-  }
-
-  return json({ error: "not_found" }, 404);
+  // `body` is set only for a POST that passed the same-origin and JSON checks below.
+  if (!body) return methodNotAllowed("POST");
+  const provider = action[2] as Provider;
+  return action[1] === "connect" ? connect(request, env, access, provider) : disconnect(env, provider);
 }
 
 /**
@@ -214,17 +228,20 @@ export async function routeRequest(request: Request, env: Env, access: VerifiedA
 
   // Every POST carries a JSON object (an empty one when there is nothing to send). The body
   // is read here, once. A cross-site form can't send `application/json` without a preflight.
-  // A POST to a GET-only connection route is not asked for one: `routeSetup` answers it 405
-  // whatever it carries, and nothing reads its body.
+  // A POST to a GET-only connection route is not asked for one: `routeGetOnly` answers it
+  // 405 whatever it carries, and nothing reads its body.
+  const getOnly = matchGetOnlyRoute(url.pathname);
+  if (getOnly) return routeGetOnly(getOnly, request, env, access);
+
   let body: Record<string, unknown> | null = null;
-  if (method === "POST" && !isGetOnlyRoute(url.pathname)) {
+  if (method === "POST") {
     body = await readJson(request);
     if (!body) return json({ error: "bad_body" }, 400);
   }
 
   if (url.pathname.startsWith("/api/")) return routeApi(method, url.pathname, body, env);
 
-  const setup = await routeSetup(request, url.pathname, body, env, access);
+  const setup = await routeSetupAction(request, url.pathname, body, env, access);
   if (setup) return setup;
 
   if (!readOnly) return new Response("Method not allowed", { status: 405 });
