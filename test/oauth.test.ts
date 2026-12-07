@@ -437,6 +437,19 @@ describe("Refresh", () => {
     });
   });
 
+  it("a refreshed token is still handed back when it can't be saved", async () => {
+    const expired = connection({ expiresAt: T0 - 1 });
+    await put(expired);
+    providers.answer(GOOGLE_TOKEN_URL, googleRefreshed());
+
+    // KV refuses the write (say, a 429). Google's answer is good, so the request carries on with it.
+    expect(await googleAccessToken(hubEnv({ TOKENS: kvThatCannotStoreTokens() }), T0)).toBe("google-access-two");
+
+    // The record is as it was, so the next request refreshes again.
+    expect(await stored()).toEqual(expired);
+    expect(providers.calls).toHaveLength(1);
+  });
+
   it("invalid_grant re-reads once and deletes only the same connection, then answers not_connected", async () => {
     await put(connection({ expiresAt: T0 - 1 }));
     providers.answer(GOOGLE_TOKEN_URL, oauthError("invalid_grant"));

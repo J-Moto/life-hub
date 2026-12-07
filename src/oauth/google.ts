@@ -181,7 +181,8 @@ const isFresh = (token: StoredToken, now: number): boolean =>
 
 /**
  * Refreshes `token` and saves the result. Two requests may do this at once: each gets a
- * valid access token and the last one saved wins (G6c).
+ * valid access token and the last one saved wins (G6c). A save that fails does not fail the
+ * request: the new access token is handed back all the same (G5).
  *
  * On `invalid_grant` the record is re-read once. If it is still this connection, it is
  * deleted and the answer is `not_connected`. If a newer connection has replaced it, that
@@ -199,14 +200,21 @@ async function refreshAndSave(
 
   const grant = await refreshGoogleToken(client, token.refreshToken, now);
   if (grant !== "invalid_grant") {
-    await store.put("google", {
-      ...token,
-      accessToken: grant.accessToken,
-      expiresAt: grant.expiresAt,
-      // Google's docs show no new refresh token here. If one comes, it is the one to keep.
-      refreshToken: grant.refreshToken ?? token.refreshToken,
-      scope: grant.scope ?? token.scope,
-    });
+    try {
+      await store.put("google", {
+        ...token,
+        accessToken: grant.accessToken,
+        expiresAt: grant.expiresAt,
+        // Google's docs show no new refresh token here. If one comes, it is the one to keep.
+        refreshToken: grant.refreshToken ?? token.refreshToken,
+        scope: grant.scope ?? token.scope,
+      });
+    } catch (e) {
+      // Google's answer is good whether or not KV took it (say, a 429). The request carries
+      // on with the token, the record is as it was, and the next request refreshes again.
+      // The error's name only: messages can hold addresses.
+      console.warn("google_token_save_failed", e instanceof Error ? e.name : "unknown");
+    }
     return grant.accessToken;
   }
 
