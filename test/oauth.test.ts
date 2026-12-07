@@ -721,6 +721,42 @@ describe("Connect", () => {
     expect(providers.calls).toEqual([]);
   });
 
+  it("a connect that can't store its login state leaves the stored connection alone", async () => {
+    await (await tokenStore()).put("google", connection());
+    const stored = await env.TOKENS.get("oauth:google");
+    // KV refuses the login state (say, a 429). Everything else works.
+    const kv = {
+      get: (key: string) => env.TOKENS.get(key),
+      delete: (key: string) => env.TOKENS.delete(key),
+      put: (key: string, value: string, options?: KVNamespacePutOptions) =>
+        key.startsWith("login:") ? Promise.reject(new Error("KV put failed")) : env.TOKENS.put(key, value, options),
+    } as unknown as KVNamespace;
+
+    // A thrown error is the Worker's 500: the page says "didn't save" and the owner tries again.
+    await expect(post("/setup/connect/google", hubEnv({ TOKENS: kv }))).rejects.toThrow("KV put failed");
+
+    // The hub is still connected: nothing was revoked and nothing deleted.
+    expect(await env.TOKENS.get("oauth:google")).toBe(stored);
+    expect(providers.calls).toEqual([]);
+    expect(await loginKeys()).toEqual([]);
+  });
+
+  it("a connect that can't end the stored connection sends the owner nowhere", async () => {
+    await (await tokenStore()).put("google", connection());
+    providers.answer(GOOGLE_REVOKE_URL, revoked());
+    // KV refuses to delete the token record. Everything else works.
+    const kv = {
+      get: (key: string) => env.TOKENS.get(key),
+      delete: (key: string) =>
+        key.startsWith("oauth:") ? Promise.reject(new Error("KV delete failed")) : env.TOKENS.delete(key),
+      put: (key: string, value: string, options?: KVNamespacePutOptions) => env.TOKENS.put(key, value, options),
+    } as unknown as KVNamespace;
+
+    // No answer, so no sign-in address and no cookie: a new grant can't be made beside the
+    // old record. A login state that was stored is never handed out, and expires unused.
+    await expect(post("/setup/connect/google", hubEnv({ TOKENS: kv }))).rejects.toThrow("KV delete failed");
+  });
+
   it("connect needs POST and the F5 checks", async () => {
     const viaGet = await get("/setup/connect/google");
     expect(viaGet.status).toBe(405);
