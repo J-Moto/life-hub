@@ -8,6 +8,8 @@ import {
   getHabits,
   getTasks,
   json,
+  notConfigured,
+  notEnabled,
   readCalendarConfig,
   readConfig,
   readHabitsConfig,
@@ -18,7 +20,9 @@ import {
   restart,
   type Config,
 } from "./api";
+import type { Provider } from "./crypto/tokens";
 import { readJson } from "./domain/input";
+import { connect, disconnect, oauthCallback, setupPage } from "./setup";
 import { NotConnectedError, type TaskReader, type TaskWriter, type TaskWrites } from "./sources/types";
 
 type WriteRoute = { kind: "complete"; taskId: string } | { kind: "next" } | { kind: "restart" };
@@ -32,7 +36,6 @@ function matchWriteRoute(pathname: string): WriteRoute | null {
 }
 
 const notConnected = (e: NotConnectedError): Response => json({ error: "not_connected", provider: e.provider }, 503);
-const notConfigured = (): Response => json({ error: "not_configured" }, 503);
 
 /**
  * One section's way in: the provider first (`not_connected`), then that section's own
@@ -76,8 +79,6 @@ function has<K extends keyof TaskWriter>(
 ): writes is TaskWrites & Pick<TaskWriter, K> {
   return methods.every((m) => typeof writes[m] === "function");
 }
-
-const notEnabled = (): Response => json({ error: "not_enabled" }, 503);
 
 /**
  * A write route. The write gate comes first, per route: a route whose own write methods
@@ -149,6 +150,66 @@ async function routeApi(
   return json({ error: "not_found" }, 404);
 }
 
+// `:provider` is one of the two literal names. Nothing is decoded, so an encoded or
+// differently cased name is simply not a route.
+const SETUP_ACTION_ROUTE = /^\/setup\/(connect|disconnect)\/(ticktick|google)$/;
+const CALLBACK_ROUTE = /^\/oauth\/(ticktick|google)\/callback$/;
+
+const methodNotAllowed = (allow: string): Response =>
+  new Response("Method not allowed", { status: 405, headers: { Allow: allow } });
+
+/** A connection route that is never a POST: the setup page, or a provider's callback. */
+type GetOnlyRoute = { kind: "setup" } | { kind: "callback"; provider: Provider };
+
+/**
+ * The one place that names the GET-only connection routes. `routeRequest` uses it twice:
+ * to ask no JSON body of a POST to one, and to hand the request to `routeGetOnly`.
+ */
+function matchGetOnlyRoute(pathname: string): GetOnlyRoute | null {
+  if (pathname === "/setup") return { kind: "setup" };
+  const callbackFrom = pathname.match(CALLBACK_ROUTE);
+  return callbackFrom ? { kind: "callback", provider: callbackFrom[1] as Provider } : null;
+}
+
+/** Answers a GET-only route: the method decides, and nothing reads a body. */
+async function routeGetOnly(route: GetOnlyRoute, request: Request, env: Env, access: VerifiedAccess): Promise<Response> {
+  const method = request.method;
+  if (route.kind === "setup") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+    const page = await setupPage(env, access);
+    // The page only reads, so a HEAD is answered like the GET, without the page itself.
+    return method === "HEAD" ? new Response(null, { status: page.status, headers: page.headers }) : page;
+  }
+
+  // The one GET that writes, so it is routed by name and by method: a HEAD does not run it.
+  // Its checks are G6b's (state, cookie, Access email), inside `oauthCallback`.
+  if (method !== "GET") return methodNotAllowed("GET");
+  return oauthCallback(request, env, access, route.provider);
+}
+
+/**
+ * Connect and disconnect, or null for a path outside `/setup/` and `/oauth/`. A path under
+ * them that is not a route is a 404 here: it never falls through to the static files. The
+ * GET-only routes (`matchGetOnlyRoute`) are answered before this is asked.
+ */
+async function routeSetupAction(
+  request: Request,
+  pathname: string,
+  body: Record<string, unknown> | null,
+  env: Env,
+  access: VerifiedAccess,
+): Promise<Response | null> {
+  if (!pathname.startsWith("/setup/") && !pathname.startsWith("/oauth/")) return null;
+
+  const action = pathname.match(SETUP_ACTION_ROUTE);
+  if (!action) return json({ error: "not_found" }, 404);
+
+  // `body` is set only for a POST that passed the same-origin and JSON checks below.
+  if (!body) return methodNotAllowed("POST");
+  const provider = action[2] as Provider;
+  return action[1] === "connect" ? connect(request, env, access, provider) : disconnect(env, provider);
+}
+
 /**
  * Everything that happens after the Access check. It does not verify the Access token
  * itself, so it can't be called without the result of a check that passed: `access` is
@@ -167,6 +228,11 @@ export async function routeRequest(request: Request, env: Env, access: VerifiedA
 
   // Every POST carries a JSON object (an empty one when there is nothing to send). The body
   // is read here, once. A cross-site form can't send `application/json` without a preflight.
+  // A POST to a GET-only connection route is not asked for one: `routeGetOnly` answers it
+  // 405 whatever it carries, and nothing reads its body.
+  const getOnly = matchGetOnlyRoute(url.pathname);
+  if (getOnly) return routeGetOnly(getOnly, request, env, access);
+
   let body: Record<string, unknown> | null = null;
   if (method === "POST") {
     body = await readJson(request);
@@ -174,6 +240,9 @@ export async function routeRequest(request: Request, env: Env, access: VerifiedA
   }
 
   if (url.pathname.startsWith("/api/")) return routeApi(method, url.pathname, body, env);
+
+  const setup = await routeSetupAction(request, url.pathname, body, env, access);
+  if (setup) return setup;
 
   if (!readOnly) return new Response("Method not allowed", { status: 405 });
   return env.ASSETS.fetch(request);
