@@ -1362,7 +1362,7 @@ describe("Setup page", () => {
     expect(part(html, "ticktick")).toEqual({ status: "not connected", connect: "absent", disconnect: "absent" });
 
     // The CSP allows no inline script or style: the one script is the static file.
-    expect(html.match(/<script[^>]*>[^<]*<\/script>/g)).toEqual(['<script type="module" src="/setup.js"></script>']);
+    expect(html.match(/<script[^>]*>[^<]*<\/script>/gi)).toEqual(['<script type="module" src="/setup.js"></script>']);
     expect(html).not.toMatch(/\son[a-z]+=/i);
     expect(html).not.toMatch(/\sstyle=/i);
     expect(html).not.toContain("<style");
