@@ -112,6 +112,34 @@ describe("setup page script", () => {
     expect(page.connect.disabled).toBe(false);
   });
 
+  it("an earlier press's 5-second wait does not switch Connect on during a later press", async () => {
+    let finish: (res: Response) => void = () => undefined;
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(answer({ url: SIGN_IN }))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+    const page = await loadSetupPage();
+    vi.useFakeTimers();
+
+    // Off to Google, and back a second later: the browser restores the page as it was left.
+    await page.connect.press();
+    vi.advanceTimersByTime(1000);
+    page.pageshow(true);
+    expect(page.connect.disabled).toBe(false);
+
+    // Pressed again. Five seconds after the first press its request is still running.
+    const pressed = page.connect.press();
+    vi.advanceTimersByTime(4000);
+    expect(page.connect.disabled).toBe(true);
+
+    // The second press's own wait counts from when it sends the browser off, and not before.
+    finish(answer({ url: SIGN_IN }));
+    await pressed;
+    vi.advanceTimersByTime(4999);
+    expect(page.connect.disabled).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(page.connect.disabled).toBe(false);
+  });
+
   it("an ordinary page load does not switch a button back on while its request is running", async () => {
     let finish: (res: Response) => void = () => undefined;
     vi.spyOn(globalThis, "fetch").mockReturnValue(new Promise<Response>((resolve) => (finish = resolve)));

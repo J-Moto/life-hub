@@ -732,7 +732,8 @@ describe("Connect", () => {
         key.startsWith("login:") ? Promise.reject(new Error("KV put failed")) : env.TOKENS.put(key, value, options),
     } as unknown as KVNamespace;
 
-    // A thrown error is the Worker's 500: the page says "didn't save" and the owner tries again.
+    // A thrown error is the Worker's 500: the page says "Couldn't start the connection. Try
+    // again." and the owner tries again.
     await expect(post("/setup/connect/google", hubEnv({ TOKENS: kv }))).rejects.toThrow("KV put failed");
 
     // The hub is still connected: nothing was revoked and nothing deleted.
@@ -743,6 +744,7 @@ describe("Connect", () => {
 
   it("a connect that can't end the stored connection sends the owner nowhere", async () => {
     await (await tokenStore()).put("google", connection());
+    const stored = await env.TOKENS.get("oauth:google");
     providers.answer(GOOGLE_REVOKE_URL, revoked());
     // KV refuses to delete the token record. Everything else works.
     const kv = {
@@ -755,6 +757,12 @@ describe("Connect", () => {
     // No answer, so no sign-in address and no cookie: a new grant can't be made beside the
     // old record. A login state that was stored is never handed out, and expires unused.
     await expect(post("/setup/connect/google", hubEnv({ TOKENS: kv }))).rejects.toThrow("KV delete failed");
+
+    // What is left behind: the revoke came before the delete, so the record is still stored
+    // and its grant is already ended at Google. /setup says "connected" until Disconnect, or
+    // a refresh that Google answers with `invalid_grant` (G5), deletes the record.
+    expect(providers.callsTo(GOOGLE_REVOKE_URL)).toHaveLength(1);
+    expect(await env.TOKENS.get("oauth:google")).toBe(stored);
   });
 
   it("connect needs POST and the F5 checks", async () => {

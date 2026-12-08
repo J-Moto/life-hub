@@ -7,6 +7,19 @@ const note = document.getElementById("note");
 /** How long after being sent to a sign-in page the page counts as "never left" (ms). */
 const STILL_HERE_MS = 5000;
 
+/**
+ * Each button's running "never left" wait, by button. A wait belongs to one press: it is
+ * stopped when its button is pressed again and when the browser restores the page, so it
+ * can't switch the button on in the middle of a later press. One button's press leaves
+ * another button's wait alone.
+ */
+const stillHereWaits = new Map();
+
+function stopStillHereWait(control) {
+  clearTimeout(stillHereWaits.get(control));
+  stillHereWaits.delete(control);
+}
+
 // The OAuth callback sends the owner back here with one fixed word in the address. Show its
 // fixed text, then take the word out of the address bar.
 const resultText = setupResultText(location.search);
@@ -44,6 +57,7 @@ for (const section of document.querySelectorAll("section[data-provider]")) {
   for (const control of section.querySelectorAll("button[data-action]")) {
     control.addEventListener("click", async () => {
       const action = control.dataset.action;
+      stopStillHereWait(control);
       control.disabled = true;
       const out = setupOutcome(action, provider, await post(`/setup/${action}/${provider}`));
 
@@ -53,9 +67,13 @@ for (const section of document.querySelectorAll("section[data-provider]")) {
       // the button comes back on after a few seconds, so the owner can press it again.
       if (out.goTo) {
         location.assign(out.goTo);
-        setTimeout(() => {
-          control.disabled = false;
-        }, STILL_HERE_MS);
+        stillHereWaits.set(
+          control,
+          setTimeout(() => {
+            stillHereWaits.delete(control);
+            control.disabled = false;
+          }, STILL_HERE_MS),
+        );
         return;
       }
       control.disabled = false;
@@ -72,8 +90,12 @@ for (const section of document.querySelectorAll("section[data-provider]")) {
 }
 
 // Back from the provider's sign-in page, a browser may restore this page as it was left
-// (the back/forward cache), with the pressed button still off. Switch the buttons back on.
+// (the back/forward cache), with the pressed button still off and its "never left" wait
+// still running. Stop the waits and switch the buttons back on.
 window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
-  for (const control of document.querySelectorAll("button[data-action]")) control.disabled = false;
+  for (const control of document.querySelectorAll("button[data-action]")) {
+    stopStillHereWait(control);
+    control.disabled = false;
+  }
 });

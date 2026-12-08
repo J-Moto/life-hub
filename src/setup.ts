@@ -150,7 +150,7 @@ export async function connect(request: Request, env: Env, access: VerifiedAccess
   if (!settings) return notConfigured();
 
   // The login state is written first. If KV refuses it, connect fails here, with the stored
-  // connection untouched: a failed connect never leaves the hub disconnected.
+  // connection untouched.
   const login = await issueLoginState(env.TOKENS, provider, access.email, Date.now());
 
   // The page offers Connect only while not connected (G1), but a second tab can still press
@@ -159,7 +159,10 @@ export async function connect(request: Request, env: Env, access: VerifiedAccess
   // whatever the revoke did. It is not done after the new token is stored: Google's docs
   // don't say that revoking one token leaves the account's other tokens for this app alone.
   // If this throws (KV can't read or delete the record), nothing is answered: the state
-  // above is never handed out, has no cookie, and expires unused.
+  // above is never handed out, has no cookie, and expires unused. A delete that fails comes
+  // after the revoke, so it can leave the record stored with its grant already ended at
+  // Google: /setup says "connected" until Disconnect, or a refresh that Google answers with
+  // `invalid_grant` (G5), deletes the record (accepted, G1).
   await endGoogleConnection(env, settings.store);
 
   const url = googleSignInUrl({
