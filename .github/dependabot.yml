@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: "weekly"
       day: "saturday"
+    # Wait until a new version is 7 days old before proposing it.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       dev-dependencies:
@@ -14,3 +17,5 @@ updates:
     schedule:
       interval: "weekly"
       day: "saturday"
+    cooldown:
+      default-days: 7
