@@ -37,6 +37,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Test the Claude Code guard hook
+        run: node --test .claude/hooks/
       - run: npm audit --omit=dev --audit-level=high
 
   secrets:
