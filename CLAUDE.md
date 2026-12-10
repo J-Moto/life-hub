@@ -24,6 +24,7 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Typecheck: `npm run typecheck`
 - Tests: `npm test`
 - Run npm test, npm run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
+- Run git from the repo folder; never use git -C.
 - `git diff`, `git push`, `gh`, branch delete and a true `git status` run outside the sandbox.
 - Before a branch switch or pull, check `git diff --stat <from> <to> -- .claude`. If it lists `settings.json`, ask the owner to run the switch with `!`; in the sandbox it half-fails.
 
