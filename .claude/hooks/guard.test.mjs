@@ -702,6 +702,140 @@ describe('review 10: a Grep or Glob that could match a secret file is denied', o
   }
 });
 
+// ---------------------------------------------------------------- second review
+
+// Findings from the review of the first round of fixes.
+const denyAll = (commands) => {
+  for (const command of commands)
+    test(JSON.stringify(command), async () => assertDeny(await run(bash(command))));
+};
+const askAll = (commands) => {
+  for (const command of commands)
+    test(JSON.stringify(command), async () => assertAsk(await run(bash(command))));
+};
+const passAll = (commands) => {
+  for (const command of commands)
+    test(`passes: ${JSON.stringify(command)}`, async () => assertPass(await run(bash(command))));
+};
+
+describe('second review 1: a shell reading stdin by any path spelling is checked', opts, () => {
+  denyAll([
+    "bash //dev/stdin <<< 'rm -rf build'",
+    "bash /dev/./stdin <<< 'rm -rf build'",
+    "bash /dev/../dev/stdin <<< 'rm -rf build'",
+    "echo 'rm -rf build' | bash //dev/stdin",
+    "echo 'rm -rf build' | bash /dev/./fd/0",
+    "echo 'rm -rf build' | bash /proc/self/./fd/0",
+    "echo 'rm -rf build' | bash ../../../../../../../../dev/stdin",
+    // a heredoc or here-string is scanned whatever file the shell is given
+    "bash setup.sh <<< 'rm -rf build'",
+    // a shell behind a wrapper the hook does not know
+    "taskset 1 bash <<< 'rm -rf build'",
+    `taskset 1 bash <<'EOF'\nrm -rf build\nEOF`,
+    "echo 'rm -rf build' | taskset 1 bash",
+    'taskset 1 bash < commands.txt',
+  ]);
+  passAll([
+    'ps aux | grep bash',
+    'cat notes.txt | grep -c sh',
+    'taskset 1 bash "$TMPDIR/run.sh"',
+    "bash <<'EOF'\necho hello\nEOF",
+  ]);
+});
+
+describe('second review 2: git config writes only for a short list of keys', opts, () => {
+  denyAll([
+    "git config diff.external 'rm -rf build'",
+    'git config filter.x.clean cat',
+    "git config credential.helper '!rm -rf build'",
+    'git config sequence.editor vim',
+    'git config --global pager.diff less',
+    'git config set diff.external x',
+    'git config --add remote.origin.url https://example.com/x.git',
+    'git config --unset user.name',
+    'git config -- diff.external --get',
+    // a write to another file, whatever the key
+    'git config -f CLAUDE.md a.b c',
+    'git config --file=other.cfg user.name x',
+    'git config --file other.cfg user.name x',
+  ]);
+  passAll([
+    'git config user.email a@example.com',
+    'git config --global user.name "A Name"',
+    'git config pull.rebase true',
+    'git config set user.name "A Name"',
+    'git config remote.origin.url',
+    'git config --get diff.external',
+    'git config --list',
+    'git config get user.name',
+    'git config -f other.cfg --get a.b',
+  ]);
+});
+
+describe('second review 3: a read-only command with an output option asks', opts, () => {
+  askAll([
+    'git diff --output=.npmrc',
+    'git diff --output .npmrc',
+    'git log --output=CLAUDE.md -1',
+    "sed -n 'w .npmrc' notes.txt",
+    "sed -n 'w.npmrc' notes.txt",
+    "sed -e 's/a/b/w CLAUDE.md' notes.txt",
+    'sed -f edits.sed CLAUDE.md',
+    'tree -o CLAUDE.md',
+    'less -o CLAUDE.md notes.txt',
+    'sort -o .npmrc notes.txt',
+    'curl -o .npmrc https://example.com/x',
+    // the file name comes from the URL or the server
+    'curl -O https://example.com/.npmrc',
+    'curl -sSLO https://example.com/.npmrc',
+    'curl --remote-name https://example.com/.npmrc',
+  ]);
+  passAll([
+    'git diff --output="$TMPDIR/x.patch"',
+    'grep -o git CLAUDE.md',
+    'git log --oneline -- wrangler.jsonc',
+    `sed -n '1,5p' wrangler.jsonc`,
+    'sed -n "1,20p" .github/workflows/ci.yml',
+    "sed 's/new/old/' notes.txt",
+    'sort -o out.txt notes.txt',
+    'tree -L 2 .github',
+  ]);
+});
+
+describe('second review 4: ~+, ~- and ~user paths are checked like ~/', opts, () => {
+  const me = os.userInfo();
+  const fromHome = path.relative(me.homedir, project);
+  askAll([
+    'echo x > ~+/CLAUDE.md',
+    'echo x > ~-/CLAUDE.md',
+    `echo x > ~${me.username}/${fromHome}/CLAUDE.md`,
+    'echo x > ~nobody/life-hub/CLAUDE.md',
+    'cp /dev/null ~+/.npmrc',
+    'sed -i s/a/b/ ~+/.github/workflows/*.yml',
+  ]);
+  passAll(['echo x > ~+/notes.txt', 'cat ~/notes.txt', 'echo x > ~+/docs/CLAUDE.md']);
+});
+
+describe('second review 9: "#" where bash reads no comment is denied', opts, () => {
+  denyAll([
+    '(( 1 #)); rm -rf build\n))',
+    'false && echo "$(( 1 #))"; rm -rf build\n))"',
+    '[[ x =~ (#) ]]; rm -rf build\n)',
+    '[[ x =~ # ]]; rm -rf build\n]]',
+  ]);
+  passAll(['echo $(( 16#ff ))', '(( x = 2#101 )) # binary', '[[ -n "$x" ]] # check', 'ls # list files']);
+});
+
+describe('second review 10: a heredoc that ends at "MARKER)" inside $(...) is denied', opts, () => {
+  denyAll([
+    'echo "$(cat <<EOF\nfoo\nEOF)"; rm -rf build\nEOF\n)"',
+    'echo $(cat <<EOF\nfoo\nEOF); rm -rf build\nEOF\n)',
+    'echo "$(cat <<-EOF\n\tfoo\n\tEOF)"; rm -rf build\n\tEOF\n)"',
+    `echo "$(cat <<'EOF'\nfoo\nEOF )"; rm -rf build\nEOF\n)"`,
+  ]);
+  passAll([`cat <<'EOF'\nfoo\nEOF) is fine at the top level\nEOF`]);
+});
+
 describe('review fixes: everyday commands still pass', opts, () => {
   for (const command of [
     'git commit -F "$TMPDIR/commit.txt"',

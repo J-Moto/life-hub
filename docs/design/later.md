@@ -22,6 +22,7 @@ Nothing in this file is part of v1. Decision IDs such as A4 or D1 refer to `v1.m
 - **Approvals and progress updates on the phone:** the same security rules apply to anything approved there.
 - **Later, possibly:** a phone app that reuses the same `/api/*` routes.
 - **Later, possibly:** Bitwarden for passkeys and, if a home server is built, possibly Bitwarden Secrets Manager.
+- Guard hook: 4 deferred review findings from the 176c210 review (wildcard/cd paths, Grep/Glob globs). Details in the private project notes.
 - **Later still:** the smart layer (section 2).
 
 ---

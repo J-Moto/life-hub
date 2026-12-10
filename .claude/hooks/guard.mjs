@@ -24,7 +24,10 @@ const REASON = {
   forcePush: 'guard: force push is blocked',
   noVerify: 'guard: skipping git hooks is blocked',
   gitConfig: 'guard: overriding git config for one command is blocked',
-  gitConfigKey: 'guard: git config for core.*, include.* or alias.*, or for a key that is not plain text, is blocked',
+  gitConfigKey:
+    'guard: git config is limited to reads and to a short list of harmless keys; core.*, include.* and alias.* are blocked',
+  comment: 'guard: a "#" inside (( )) or [[ ]] cannot be checked',
+  heredocEnd: 'guard: a heredoc line that starts with its end marker and a ")" cannot be checked',
   deploy: 'guard: deploys and secret changes are blocked',
   npmPath: 'guard: npm and npx must run by bare name with an unchanged PATH',
   npmForm: 'guard: npm options before the subcommand or script name cannot be checked',
@@ -67,8 +70,17 @@ const GLOB = /[*?[]/;
 const WRITE_OPS = ['>', '>>', '>|', '&>', '&>>', '<>', '>&'];
 
 // writes: the targets of output redirects, kept for the safety-path check.
-// redirected: the command has a redirect of any kind.
-const newCommand = () => ({ words: [], heredocs: [], herestrings: [], writes: [], redirected: false });
+// redirected: the command has a redirect of any kind. piped: it reads the
+// output of the command before it. stdinFile: its stdin comes from "<".
+const newCommand = () => ({
+  words: [],
+  heredocs: [],
+  herestrings: [],
+  writes: [],
+  redirected: false,
+  piped: false,
+  stdinFile: false,
+});
 
 // Splits a command line into simple commands. Every command found anywhere,
 // including inside $(...), backticks, <(...) and subshells, lands in `out`.
@@ -79,6 +91,7 @@ class Parser {
     this.out = [];
     this.depth = 0;
     this.noHeredoc = 0; // > 0 while inside (( ... )) where "<<" is a shift
+    this.noComment = 0; // > 0 while inside a ( ... ) of a [[ ... ]] test
     // > 0 while inside a $(...) that sits in double quotes, ${...} or a heredoc
     // body. If the parser misjudged where such a $(...) ends, the rest would be
     // read as plain text and never checked, so anything doubtful is denied there.
@@ -113,6 +126,7 @@ class Parser {
     // True where a case statement expects a pattern: after `case WORD in` and
     // after `;;`. The words up to the next ")" are a pattern, not a command.
     let casePattern = false;
+    let inTest = false; // between `[[` and `]]`, also across the groups inside
 
     const word = () => (cur ??= { text: '', mask: '', exp: false, quoted: false });
     const plain = (w, text) => w !== undefined && !w.quoted && w.text === text;
@@ -157,6 +171,8 @@ class Parser {
       cmd.words.push(w);
       // The ")" of a case pattern can be mistaken for the end of a $(...).
       if (this.hidden > 0 && plain(w, 'case')) throw new ParseError('caseHidden');
+      if (plain(w, '[[')) inTest = true;
+      else if (plain(w, ']]')) inTest = false;
       if (caseHeader()) {
         caseDepth++;
         casePattern = true;
@@ -194,7 +210,7 @@ class Parser {
         if (c === '\n') {
           endCommand();
           this.i++;
-          if (pending.length > 0) this.readHeredocs(pending);
+          if (pending.length > 0) this.readHeredocs(pending, inParen);
           pending = [];
           continue;
         }
@@ -204,6 +220,9 @@ class Parser {
           continue;
         }
         if (c === '#' && cur === null) {
+          // Bash reads (( ... )) and a [[ ... ]] test as raw text with no
+          // comments, so skipping the rest of the line could skip a command.
+          if (inTest || this.noComment > 0 || this.noHeredoc > 0) throw new ParseError('comment');
           while (this.i < s.length && s[this.i] !== '\n') this.i++;
           continue;
         }
@@ -261,6 +280,7 @@ class Parser {
           const glued = cur ? cur.text : '';
           endWord();
           cmd.redirected = true;
+          if (c === '<' && !s.startsWith('<<', this.i)) cmd.stdinFile = true; // < <& <>
           const op = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>&', '>|', '<&', '<>'].find((o) =>
             s.startsWith(o, this.i),
           ) ?? c;
@@ -293,12 +313,18 @@ class Parser {
         if (c === '|') {
           endCommand();
           this.i += next === '|' || next === '&' ? 2 : 1;
+          if (next !== '|') cmd.piped = true;
           continue;
         }
         if (c === '(') {
           endCommand();
           this.i++;
-          this.scanGroup();
+          if (inTest) this.noComment++;
+          try {
+            this.scanGroup();
+          } finally {
+            if (inTest) this.noComment--;
+          }
           continue;
         }
         if (c === ')') {
@@ -331,7 +357,7 @@ class Parser {
     }
   }
 
-  readHeredocs(pending) {
+  readHeredocs(pending, inParen) {
     const s = this.s;
     for (const hd of pending) {
       let j = this.i;
@@ -339,12 +365,17 @@ class Parser {
       let after = -1;
       while (j <= s.length) {
         const nl = s.indexOf('\n', j);
-        const line = s.slice(j, nl === -1 ? s.length : nl);
-        if ((hd.strip ? line.replace(/^\t+/, '') : line) === hd.delim) {
+        const whole = s.slice(j, nl === -1 ? s.length : nl);
+        const line = hd.strip ? whole.replace(/^\t+/, '') : whole;
+        if (line === hd.delim) {
           endOfBody = j;
           after = nl === -1 ? s.length : nl + 1;
           break;
         }
+        // Inside $(...) bash also ends the heredoc at "MARKER)", which closes
+        // the $(...) as well. This parser would read on to the next marker.
+        if (inParen && line.startsWith(hd.delim) && /^[ \t]*\)/.test(line.slice(hd.delim.length)))
+          throw new ParseError('heredocEnd');
         if (nl === -1) break;
         j = nl + 1;
       }
@@ -506,8 +537,6 @@ const RUNS_STRING = new Set([
   '.', 'source', 'trap', 'watch', 'strace', 'ltrace', 'busybox', 'toybox', 'flock', 'chronic',
   'parallel', 'script', 'su', 'runuser', 'chroot', 'nsenter', 'unshare', 'systemd-run', 'entr', 'expect',
 ]);
-// Where a shell reads its script from stdin even though a file name is given.
-const STDIN_FILE = /^(-|\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/(self|\d+)\/fd\/\d+)$/;
 
 // Options of wrapper commands that take the next word as their value.
 const WRAPPER_VALUES = {
@@ -658,6 +687,7 @@ function checkCommand(allWords, ctx, state) {
     const base = baseName(a.text);
     if (a.exp || isOption(a.text)) continue;
     if (!GUARDED.has(base) && !SHELLS.has(base) && base !== 'eval') continue;
+    if (SHELLS.has(base) && READERS.has(name)) continue; // `ps aux | grep bash`
     const askBefore = state.ask;
     checkCommand(args.slice(i), { ...inner, net: true }, state);
     state.ask = askBefore;
@@ -707,8 +737,10 @@ function checkGit(args, state) {
 
   // `git apply` writes whatever files the patch names. Other subcommands that
   // are not known to leave the working tree alone ask when given a safety path.
+  // A read-only subcommand writes a file too when given --output.
+  const writesOutput = rest.some((a) => OUTPUT_OPTION.test(a.text));
   if (sub.text === 'apply') ask(state, REASON.safetyBash);
-  else if (!GIT_READS.has(sub.text) && rest.some((a) => safetyTouch(a, state)))
+  else if ((!GIT_READS.has(sub.text) || writesOutput) && rest.some((a) => safetyTouch(a, state)))
     ask(state, REASON.safetyBash);
 
   if (sub.text === 'commit') {
@@ -752,8 +784,33 @@ function checkGit(args, state) {
       GLOB.test(a.mask) ||
       /^(core|include|includeif|alias)(\.|$)/i.test(a.text) ||
       ['-e', '--edit', 'edit'].includes(a.text);
-    if (rest.some(risky)) return deny(state, REASON.gitConfigKey);
+    if (rest.some(risky) || !gitConfigAllowed(rest)) return deny(state, REASON.gitConfigKey);
   }
+}
+
+const CONFIG_READS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '-l', '--list'];
+const CONFIG_SCOPES = ['--global', '--local', '--worktree'];
+// The only keys a command may set. Each holds a name, an address or a yes/no
+// style choice about git's own behaviour; none names a program, a file or a
+// URL, which is how other keys (diff.external, filter.*, credential.helper,
+// pager.*, sequence.editor, remote.*.url) end up running or reaching something.
+const CONFIG_WRITABLE = new Set([
+  'user.name', 'user.email', 'init.defaultbranch', 'pull.rebase', 'pull.ff', 'fetch.prune',
+  'push.autosetupremote', 'rebase.autostash', 'color.ui',
+]);
+
+// True for a read, and for `[set] [scope] KEY VALUE` with a key from the list.
+// Everything else counts as a write the hook does not allow: another option
+// (--file, --add, --unset, ...), another subcommand, more or fewer words.
+function gitConfigAllowed(rest) {
+  const texts = rest.map((a) => a.text);
+  if (texts.includes('--')) return false;
+  if (texts.some((t) => CONFIG_READS.includes(t)) || ['get', 'list'].includes(texts[0])) return true;
+  const words = texts[0] === 'set' ? texts.slice(1) : texts;
+  if (words.some((t) => t.startsWith('-') && !CONFIG_SCOPES.includes(t))) return false;
+  const named = words.filter((t) => !t.startsWith('-'));
+  if (named.length === 1 && texts[0] !== 'set') return true; // `git config KEY` prints the value
+  return named.length === 2 && CONFIG_WRITABLE.has(named[0].toLowerCase());
 }
 
 function checkWrangler(args, state) {
@@ -892,17 +949,24 @@ function checkShell(args, ctx, state) {
     return;
   }
   if (first?.procsub) return deny(state, REASON.shellStdin); // bash <(...)
-  if (first && !hasS && !STDIN_FILE.test(first.text)) {
+  // A heredoc or here-string on a shell is scanned as a script, whatever file
+  // the shell is given: the file may be another name for stdin.
+  const { heredocs, herestrings, piped, stdinFile } = ctx.cmd;
+  for (const body of heredocs) checkScript(body, state, ctx.depth + 1, true);
+  for (const w of herestrings) checkScript(w.text, state, ctx.depth + 1, true);
+  // /dev/stdin, /dev/fd/N and /proc/self/fd/N in any spelling, and "-".
+  const fromStdin = !first || hasS || first.text === '-' || /^\/(dev|proc)\//.test(path.resolve(state.cwd, first.text));
+  if (!fromStdin) {
     // A script file: the hook cannot see inside it. Its arguments may name a
     // safety path.
     if (args.slice(i + 1).some((a) => safetyTouch(a, state))) ask(state, REASON.safetyBash);
     return;
   }
-  if (ctx.net) return; // only a shell's name among another command's arguments
-  const { heredocs, herestrings } = ctx.cmd;
-  if (heredocs.length === 0 && herestrings.length === 0) return deny(state, REASON.shellStdin);
-  for (const body of heredocs) checkScript(body, state, ctx.depth + 1, true);
-  for (const w of herestrings) checkScript(w.text, state, ctx.depth + 1, true);
+  if (heredocs.length > 0 || herestrings.length > 0) return;
+  // A shell's name among another command's arguments, with nothing fed to it,
+  // is only a word: `which bash`.
+  if (ctx.net && !piped && !stdinFile) return;
+  deny(state, REASON.shellStdin);
 }
 
 function decideCommand(command, cwd) {
@@ -1022,8 +1086,33 @@ const INTERPRETERS = new Set(['node', 'python', 'python3', 'deno', 'bun', 'tsx',
 // Checked where the command they wrap is checked.
 const UNWRAPPED = new Set(['git', 'npm', 'npx', 'command', 'env', 'timeout', 'eval', ...SHELLS, ...Object.keys(WRAPPER_VALUES)]);
 
+// Options that make a read-only command write a file.
+const OUTPUT_OPTION = /^--(ou|log-file)/i; // --output, --outfile, --outdir, --log-file
+const SHORT_OUTPUT = { tree: /^-[^-]*o/, less: /^-[^-]*[oO]/ };
+const CURL_NAMES_FILE = /^(--remote-name|--remote-header-name|--output-dir|-[^-]*[OJ])/;
+
+// True when a sed script may write files itself: it has a "w" in it (the w
+// command or the w flag of s///), or it comes from a file the hook cannot see.
+function sedScriptWrites(args) {
+  const scripts = [];
+  let firstWord = null;
+  let named = false;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].text;
+    if (/^(--file|-[^-]*f)/.test(t)) return true;
+    if (t.startsWith('--expression=')) scripts.push(t);
+    else if (t === '--expression' || /^-[^-]*e$/.test(t)) scripts.push(args[++i]?.text ?? '');
+    else if (/^-[^-]*e/.test(t)) scripts.push(t); // -es/a/b/
+    else if (!t.startsWith('-')) firstWord ??= t;
+    else continue;
+    named ||= t.startsWith('-');
+  }
+  if (!named && firstWord !== null) scripts.push(firstWord);
+  return scripts.some((script) => /w/i.test(script));
+}
+
 function isReader(name, args) {
-  if (READERS.has(name)) return true;
+  if (READERS.has(name)) return !args.some((a) => OUTPUT_OPTION.test(a.text) || SHORT_OUTPUT[name]?.test(a.text));
   if (name === 'sed') return !args.some((a) => /^(--i|-[^-]*i)/.test(a.text)); // -i, -ni, --in-place
   if (name === 'find')
     return !args.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a.text));
@@ -1041,10 +1130,26 @@ function segmentMatches(pattern, name) {
 
 // 'inside': the path is, or is under, a safety path. 'above': it is a folder
 // that holds one. Wildcards in the path are matched one segment at a time.
+// What bash puts in place of a leading ~, ~+ or ~user. Null when the hook
+// cannot know: ~- (the folder before the last cd) and another user's home.
+function expandTilde(text, cwd) {
+  const m = /^~([^/]*)(\/.*)?$/s.exec(text);
+  if (!m) return text;
+  const rest = m[2] ?? '';
+  if (m[1] === '') return os.homedir() + rest;
+  if (m[1] === '+') return cwd + rest;
+  try {
+    const me = os.userInfo();
+    if (m[1] === me.username) return me.homedir + rest;
+  } catch {
+    // no user entry: fall through
+  }
+  return null;
+}
+
 function safetyRelation(text, cwd) {
   if (text === '') return null;
-  const expanded = text === '~' || text.startsWith('~/') ? path.join(os.homedir(), text.slice(1)) : text;
-  const abs = path.resolve(cwd, expanded);
+  const abs = path.resolve(cwd, expandTilde(text, cwd) ?? text);
   const forms = WILDCARD.test(text) ? [abs] : [...new Set([abs, realish(abs)])];
   let above = false;
   for (const form of forms) {
@@ -1072,7 +1177,8 @@ function safetyRelation(text, cwd) {
 function safetyTouch(word, state) {
   const text = word.text;
   const codeLike = word.exp || /[\s'"();,]/.test(text);
-  if ((codeLike || state.cwdMoved) && SAFETY_MENTION.test(text)) return 'inside';
+  const unknownHome = expandTilde(text, state.cwd) === null; // ~-/x, ~other/x
+  if ((codeLike || state.cwdMoved || unknownHome) && SAFETY_MENTION.test(text)) return 'inside';
   if (codeLike) return null;
   const value = text.includes('=') ? text.slice(text.indexOf('=') + 1) : ''; // of=FILE, --out=FILE
   return safetyRelation(text, state.cwd) ?? safetyRelation(value, state.cwd);
@@ -1085,6 +1191,15 @@ function checkSafetyArgs(name, args, state) {
   if (name === 'patch') return ask(state, REASON.safetyBash); // writes the files its input names
   if (name === 'cd' || name === 'pushd') {
     if (args.some((a) => safetyTouch(a, state) === 'inside')) ask(state, REASON.safetyBash);
+    return;
+  }
+  // curl -O: the file name comes from the URL or the server, not the command.
+  if (name === 'curl' && args.some((a) => CURL_NAMES_FILE.test(a.text))) return ask(state, REASON.safetyBash);
+  if (name === 'sed' && sedScriptWrites(args)) {
+    // The file a script writes sits inside the script text, so a safety name
+    // anywhere in an argument counts.
+    const names = (a) => BASH_SAFETY.some(([safe]) => a.text.includes(safe));
+    if (args.some((a) => names(a) || safetyTouch(a, state))) ask(state, REASON.safetyBash);
     return;
   }
   if (isReader(name, args)) return;
