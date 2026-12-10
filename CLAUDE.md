@@ -34,7 +34,7 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Every route that changes data is POST-only and checks the Access JWT plus same origin. Two exceptions (`docs/design/v1.md` F5): the OAuth callback, a GET from the provider's redirect, guarded by `state`, cookie and Access email instead (G6b); and token refresh inside read routes, which writes or deletes only that provider's token record (G5).
 - Smallest OAuth scopes that work: TickTick `tasks:read tasks:write`, Google `calendar.events.readonly`.
 - OAuth flows use `state` and PKCE.
-- Logs hold status codes, timings, fixed-text labels and error names only. Never tokens, auth codes, secrets, emails, request bodies, API responses or personal data.
+- The hub's own log lines hold status codes, timings, fixed-text labels and error names only. Never tokens, auth codes, secrets, emails, request bodies, full API responses or personal data. Exceptions: `docs/design/v1.md` G6.
 - New dependency = one-line reason in the PR. Prefer none.
 - In `wrangler.jsonc`, vars: only `TIME_ZONE` and `USE_FAKES`; the KV namespace ID may be committed (not a secret). Everything personal (allowed email, TickTick list IDs, calendar IDs, habit names) is set as Worker vars or secrets on Cloudflare, never in the repo (it's public).
 
