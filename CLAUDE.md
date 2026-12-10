@@ -26,7 +26,7 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Run npm test, npm run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
 
 ## Done means
-- Tests pass, typecheck passes, and you hit the changed route locally with `wrangler dev` and showed the result.
+- Tests pass and typecheck passes. If a route changed, you also hit it locally with `wrangler dev` and showed the result. Docs- or CI-only changes need tests and typecheck only.
 - If you couldn't verify something, say so plainly. Never claim a check you didn't run.
 
 ## Security rules
@@ -34,12 +34,13 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Every route that changes data is POST-only and checks the Access JWT plus same origin. Two exceptions (`docs/design/v1.md` F5): the OAuth callback, a GET from the provider's redirect, guarded by `state`, cookie and Access email instead (G6b); and token refresh inside read routes, which writes or deletes only that provider's token record (G5).
 - Smallest OAuth scopes that work: TickTick `tasks:read tasks:write`, Google `calendar.events.readonly`.
 - OAuth flows use `state` and PKCE.
-- Log status codes and timings only, never full API responses.
+- Logs hold status codes, timings, fixed-text labels and error names only. Never tokens, auth codes, secrets, emails, request bodies, API responses or personal data.
 - New dependency = one-line reason in the PR. Prefer none.
 - In `wrangler.jsonc`, vars: only `TIME_ZONE` and `USE_FAKES`; the KV namespace ID may be committed (not a secret). Everything personal (allowed email, TickTick list IDs, calendar IDs, habit names) is set as Worker vars or secrets on Cloudflare, never in the repo (it's public).
 
 ## Workflow
-- One feature per branch (`feat/<name>`), small commits, test first (TDD skill).
+- One feature per branch (`feat/<name>`), small commits. Code changes are test first (TDD skill); docs and config-only changes are not.
 - Before asking to merge: `/code-review medium`. Before merging security-related work: `/code-review high` and `/security-review`.
 - Never push, deploy or set secrets without asking.
 - Use cheaper models for chores (Haiku) and routine features (Sonnet). Token/auth code is written by the top model.
+- Pin or bump GitHub Actions and npm packages only to releases at least 7 days old (matches Dependabot's cooldown and .npmrc min-release-age). A security fix for a younger release: ask first.
