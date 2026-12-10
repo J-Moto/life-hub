@@ -17,7 +17,7 @@ Each build step adds its own checks below. Run every section up to the step that
   `git status` must say **up to date with 'origin/main'** and **nothing to commit, working tree clean**.
 - HEAD must be a commit on GitHub's main, merged through a PR: `git log -1 --oneline` matches the latest merge on GitHub.
 - Write that short commit hash in the Commit column of the record at the bottom.
-- After the deploy, if `wrangler deploy` reformatted `wrangler.jsonc`, put it back: `git checkout main -- wrangler.jsonc`.
+- After the deploy, run `git diff wrangler.jsonc`. If the only change is formatting, put it back: `git checkout main -- wrangler.jsonc`. If Wrangler added a resource ID, commit it through a PR (see "Before the first deploy").
 
 ## Before the first deploy (step 1a)
 
