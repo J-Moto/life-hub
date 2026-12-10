@@ -190,6 +190,18 @@ git add -A && git commit -m "Design v1 reviewed" && git push
 
 ---
 
+## Account security
+
+The three accounts that can change or reach the hub. Keep backup and recovery codes in the password manager, not in this repo or on the desktop.
+
+- **Cloudflare:** sign in with email and password, not social login. Two-factor on with an authenticator app **and** a security key (a Windows Hello passkey). Backup codes saved. Leave email two-factor off: email is already the reset path, so it would add no second factor.
+- **GitHub:** two-factor on with an authenticator app and a passkey. Recovery codes saved. GitHub is also the hub's Access sign-in, so this account guards the hub itself.
+- **Google:** 2-Step Verification on, plus a passkey. Backup codes saved.
+
+Checked Dec 9, 2026. Check again when changing devices.
+
+---
+
 ## What comes after (each gets its own exact steps when you get there)
 
 8. Pick a mockup direction and fill in DESIGN.md (Sonnet).
