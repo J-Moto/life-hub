@@ -24,22 +24,36 @@ const REASON = {
   forcePush: 'guard: force push is blocked',
   noVerify: 'guard: skipping git hooks is blocked',
   gitConfig: 'guard: overriding git config for one command is blocked',
-  hooksPath: 'guard: git config core.hooksPath is blocked',
+  gitConfigKey: 'guard: git config for core.*, include.* or alias.*, or for a key that is not plain text, is blocked',
   deploy: 'guard: deploys and secret changes are blocked',
   npmPath: 'guard: npm and npx must run by bare name with an unchanged PATH',
+  npmForm: 'guard: npm options before the subcommand or script name cannot be checked',
   shims: 'guard: the Safe Chain shims for npm and npx are missing',
   unknownCommand: 'guard: the command name is not plain text, so it cannot be checked',
-  brace: 'guard: brace expansion in a guarded command cannot be checked',
+  brace: 'guard: brace expansion cannot be checked; write the words out',
   shellStdin: 'guard: a shell reading its commands from stdin cannot be checked',
+  runsString: 'guard: a command that runs a string or stdin as a script cannot be checked',
   unparseable: 'guard: the command could not be parsed',
+  ansiQuote: 'guard: $\'...\' and $"..." quoting cannot be checked',
+  param: 'guard: a ${...} with quotes, escapes or braces inside cannot be checked',
+  caseHidden: 'guard: a case statement inside a quoted or expanded $(...) cannot be checked',
+  heredoc: 'guard: an unquoted heredoc with a backslash at a line end cannot be checked; quote the marker',
+  heredocHidden: "guard: this heredoc inside a quoted $(...) cannot be checked; use a plain marker such as <<'EOF'",
   nesting: 'guard: the command is nested too deeply to check',
+  safetyBash: 'guard: this command may write to a file that is part of the safety setup and needs your approval',
   secretFile: 'guard: .env and .dev.vars files are blocked',
   transcript: 'guard: session transcripts are blocked',
   safetyPath: 'guard: this file is part of the safety setup and needs your approval',
 };
 
 class BadInput extends Error {}
-class ParseError extends Error {}
+// `reason` is a key of REASON: why the command cannot be checked.
+class ParseError extends Error {
+  constructor(reason = 'unparseable') {
+    super(reason);
+    this.reason = reason;
+  }
+}
 
 // ============================================================ shell parsing
 
@@ -49,7 +63,12 @@ const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BRACE = /\{[^{}]*(,|\.\.)[^{}]*\}/;
 const GLOB = /[*?[]/;
 
-const newCommand = () => ({ words: [], heredocs: [], herestrings: [] });
+// Redirect operators that write to their target.
+const WRITE_OPS = ['>', '>>', '>|', '&>', '&>>', '<>', '>&'];
+
+// writes: the targets of output redirects, kept for the safety-path check.
+// redirected: the command has a redirect of any kind.
+const newCommand = () => ({ words: [], heredocs: [], herestrings: [], writes: [], redirected: false });
 
 // Splits a command line into simple commands. Every command found anywhere,
 // including inside $(...), backticks, <(...) and subshells, lands in `out`.
@@ -60,6 +79,10 @@ class Parser {
     this.out = [];
     this.depth = 0;
     this.noHeredoc = 0; // > 0 while inside (( ... )) where "<<" is a shift
+    // > 0 while inside a $(...) that sits in double quotes, ${...} or a heredoc
+    // body. If the parser misjudged where such a $(...) ends, the rest would be
+    // read as plain text and never checked, so anything doubtful is denied there.
+    this.hidden = 0;
   }
 
   parse() {
@@ -70,6 +93,7 @@ class Parser {
   child(src) {
     const p = new Parser(src);
     p.depth = this.depth;
+    p.hidden = this.hidden;
     return p;
   }
 
@@ -81,16 +105,28 @@ class Parser {
     let cmd = newCommand();
     let cur = null; // word being built
     let expect = null; // what the next word is: 'target' | 'heredoc' | 'herestring'
+    let targetOp = ''; // the redirect operator the next word belongs to
     let hdStrip = false;
     let hdGlueOk = true;
     let pending = []; // heredocs waiting for their body, this level only
     let caseDepth = 0; // open `case ... esac` statements, this level only
+    // True where a case statement expects a pattern: after `case WORD in` and
+    // after `;;`. The words up to the next ")" are a pattern, not a command.
+    let casePattern = false;
 
     const word = () => (cur ??= { text: '', mask: '', exp: false, quoted: false });
-    // First word of the command after keywords such as `then`, if it is unquoted.
-    const reserved = () => {
-      const first = cmd.words.find((w) => w.quoted || !KEYWORDS.has(w.text));
-      return first && !first.quoted ? first.text : null;
+    const plain = (w, text) => w !== undefined && !w.quoted && w.text === text;
+    // True when the command so far is exactly `case WORD in`, after keywords.
+    // After a redirect bash takes `case` as a plain command name.
+    const caseHeader = () => {
+      const k = cmd.words.findIndex((w) => w.quoted || !KEYWORDS.has(w.text));
+      return (
+        k !== -1 &&
+        !cmd.redirected &&
+        cmd.words.length === k + 3 &&
+        plain(cmd.words[k], 'case') &&
+        plain(cmd.words[k + 2], 'in')
+      );
     };
     const endWord = () => {
       if (cur === null) return;
@@ -98,7 +134,11 @@ class Parser {
       cur = null;
       const was = expect;
       expect = null;
-      if (was === 'target') return;
+      if (was === 'target') {
+        const toDescriptor = targetOp === '>&' && /^(\d+|-)$/.test(w.text); // 2>&1, >&-
+        if (WRITE_OPS.includes(targetOp) && !toDescriptor) cmd.writes.push(w);
+        return;
+      }
       if (was === 'herestring') return void cmd.herestrings.push(w);
       if (was === 'heredoc') {
         // Skip a heredoc body only when bash certainly reads it as one. In any
@@ -110,15 +150,26 @@ class Parser {
           IDENT.test(w.text) &&
           !cmd.words.some((x) => x.text.includes('['));
         if (sure) pending.push({ cmd, delim: w.text, quoted: w.quoted, strip: hdStrip });
+        // Scanning the body as commands could end a hidden $(...) too early.
+        else if (this.hidden > 0) throw new ParseError('heredocHidden');
         return;
       }
       cmd.words.push(w);
+      // The ")" of a case pattern can be mistaken for the end of a $(...).
+      if (this.hidden > 0 && plain(w, 'case')) throw new ParseError('caseHidden');
+      if (caseHeader()) {
+        caseDepth++;
+        casePattern = true;
+        cmd = newCommand();
+      } else if (caseDepth > 0 && cmd.words.length === 1 && plain(w, 'esac')) {
+        caseDepth--;
+        casePattern = false;
+      }
     };
     const endCommand = () => {
       endWord();
       expect = null;
-      if (caseDepth > 0 && reserved() === 'esac') caseDepth--;
-      if (cmd.words.length > 0) this.out.push(cmd);
+      if (cmd.words.length > 0 || cmd.writes.length > 0) this.out.push(cmd);
       cmd = newCommand();
     };
 
@@ -127,6 +178,19 @@ class Parser {
         const c = s[this.i];
         const next = s[this.i + 1];
 
+        if (casePattern && ';&<>\n|()'.includes(c)) {
+          endWord(); // the word may be `esac`, which ends pattern mode
+          if (casePattern && (c === '|' || c === ')' || (c === '(' && cmd.words.length === 0))) {
+            // "a|b)" and "(a)": pattern words are dropped, ")" starts the body.
+            cmd = newCommand();
+            if (c === ')') casePattern = false;
+            this.i++;
+            continue;
+          }
+          // Bash accepts nothing else before the ")" of a pattern. Carrying on
+          // could drop a real command as if it were a pattern.
+          if (casePattern && c !== '(' && (c !== '\n' || cmd.words.length > 0)) throw new ParseError();
+        }
         if (c === '\n') {
           endCommand();
           this.i++;
@@ -184,6 +248,7 @@ class Parser {
         if ((c === '<' || c === '>') && next === '(') {
           const w = word();
           w.exp = true;
+          w.procsub = true;
           w.mask += 'Q';
           this.i += 2;
           this.scan(true);
@@ -195,6 +260,7 @@ class Parser {
             cur = null;
           const glued = cur ? cur.text : '';
           endWord();
+          cmd.redirected = true;
           const op = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>&', '>|', '<&', '<>'].find((o) =>
             s.startsWith(o, this.i),
           ) ?? c;
@@ -204,14 +270,19 @@ class Parser {
             expect = 'heredoc';
             hdStrip = op === '<<-';
             hdGlueOk = !glued.includes('[');
-          } else expect = 'target';
+          } else {
+            expect = 'target';
+            targetOp = op;
+          }
           continue;
         }
         if (c === ';') {
           endCommand();
           this.i++;
+          const arm = s[this.i] === ';' || s[this.i] === '&'; // ;; ;& ;;&
           if (s[this.i] === ';') this.i++;
           if (s[this.i] === '&') this.i++;
+          if (arm && caseDepth > 0) casePattern = true;
           continue;
         }
         if (c === '&') {
@@ -231,17 +302,6 @@ class Parser {
           continue;
         }
         if (c === ')') {
-          endWord();
-          const first = reserved();
-          if (first !== 'esac' && (caseDepth > 0 || first === 'case')) {
-            // Inside a case statement the words before ")" are a pattern, not
-            // a command. (Anything else there is a syntax error in bash.)
-            if (first === 'case') caseDepth++;
-            cmd = newCommand();
-            expect = null;
-            this.i++;
-            continue;
-          }
           endCommand();
           this.i++;
           if (inParen) return;
@@ -288,8 +348,15 @@ class Parser {
         if (nl === -1) break;
         j = nl + 1;
       }
-      if (endOfBody === -1) return; // no end marker: scan the lines as commands
+      if (endOfBody === -1) {
+        if (this.hidden > 0) throw new ParseError('heredocHidden');
+        return; // no end marker: scan the lines as commands
+      }
       const body = s.slice(this.i, endOfBody);
+      // In an unquoted heredoc bash joins a line that ends in a backslash with
+      // the next one before it looks for the end marker, so it may stop earlier
+      // than this parser does.
+      if (!hd.quoted && body.includes('\\\n')) throw new ParseError('heredoc');
       this.i = after;
       hd.cmd.heredocs.push(body);
       if (!hd.quoted) this.expansionsOnly(body);
@@ -305,6 +372,7 @@ class Parser {
         k++;
       } else if (c === '$' && text[k + 1] === '(') {
         const p = this.child(text.slice(k + 2));
+        p.hidden++; // the rest of `text` is not scanned as commands
         p.scanGroup();
         this.out.push(...p.out);
         k += 1 + p.i;
@@ -360,17 +428,27 @@ class Parser {
     const n = s[this.i + 1];
     if (n === '(') {
       this.i += 2;
-      this.scanGroup();
+      if (inDouble) this.hidden++;
+      try {
+        this.scanGroup();
+      } finally {
+        if (inDouble) this.hidden--;
+      }
       w.exp = true;
       w.text += '$()';
       w.mask += 'QQQ';
       return;
     }
     if (n === '{' || n === '[') {
-      // ${...} and the old $[...] arithmetic: kept as text, not commands.
-      const end = n === '{' ? matchBrace(s, this.i + 1) : s.indexOf(']', this.i + 2);
+      // ${...} and the old $[...] arithmetic: kept as text, not commands. Only a
+      // simple body is understood: it ends at the first closing character. With
+      // a quote, an escape, a backtick or an opening brace inside, bash may end
+      // it somewhere else, so that is denied.
+      const end = s.indexOf(n === '{' ? '}' : ']', this.i + 2);
       if (end === -1) throw new ParseError();
-      this.expansionsOnly(s.slice(this.i + 2, end));
+      const body = s.slice(this.i + 2, end);
+      if (/['"\\`{]/.test(body) || (n === '[' && body.includes('['))) throw new ParseError('param');
+      this.expansionsOnly(body);
       const raw = s.slice(this.i, end + 1);
       w.exp = true;
       w.text += raw;
@@ -378,25 +456,8 @@ class Parser {
       this.i = end + 1;
       return;
     }
-    if (!inDouble && n === "'") {
-      // $'...': backslash escapes could spell anything, so treat as unknown.
-      let j = this.i + 2;
-      while (j < s.length && s[j] !== "'") j += s[j] === '\\' ? 2 : 1;
-      if (j >= s.length) throw new ParseError();
-      const raw = s.slice(this.i + 2, j);
-      if (raw.includes('\\')) w.exp = true;
-      w.text += raw;
-      w.mask += 'Q'.repeat(raw.length);
-      w.quoted = true;
-      this.i = j + 1;
-      return;
-    }
-    if (!inDouble && n === '"') {
-      w.quoted = true;
-      this.i += 2;
-      this.readDouble(w);
-      return;
-    }
+    // $'...' can spell any character with escapes; $"..." is its locale twin.
+    if (!inDouble && (n === "'" || n === '"')) throw new ParseError('ansiQuote');
     w.text += '$';
     w.mask += 'Q';
     this.i++;
@@ -432,21 +493,6 @@ function backtickText(s, start) {
   }
 }
 
-// `start` is the index of "{". Returns the index of the matching "}", or -1.
-function matchBrace(s, start) {
-  let level = 0;
-  for (let j = start; j < s.length; j++) {
-    const c = s[j];
-    if (c === '\\') j++;
-    else if (c === "'") {
-      j = s.indexOf("'", j + 1);
-      if (j === -1) return -1;
-    } else if (c === '{') level++;
-    else if (c === '}' && --level === 0) return j;
-  }
-  return -1;
-}
-
 // ============================================================ command rules
 
 const GUARDED = new Set(['rm', 'git', 'wrangler', 'npm', 'npx']);
@@ -454,6 +500,14 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 const KEYWORDS = new Set(['!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'time']);
 const DECLARE = new Set(['export', 'declare', 'typeset', 'readonly', 'local']);
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=/;
+// Commands that run a string, a file or stdin as shell commands in a way this
+// hook does not follow. They are denied whatever their arguments are.
+const RUNS_STRING = new Set([
+  '.', 'source', 'trap', 'watch', 'strace', 'ltrace', 'busybox', 'toybox', 'flock', 'chronic',
+  'parallel', 'script', 'su', 'runuser', 'chroot', 'nsenter', 'unshare', 'systemd-run', 'entr', 'expect',
+]);
+// Where a shell reads its script from stdin even though a file name is given.
+const STDIN_FILE = /^(-|\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/(self|\d+)\/fd\/\d+)$/;
 
 // Options of wrapper commands that take the next word as their value.
 const WRAPPER_VALUES = {
@@ -504,10 +558,18 @@ function checkScript(src, state, depth, disguised) {
   try {
     commands = new Parser(src).parse();
   } catch (err) {
-    if (err instanceof ParseError) return deny(state, REASON.unparseable);
+    if (err instanceof ParseError) return deny(state, REASON[err.reason] ?? REASON.unparseable);
     throw err;
   }
-  for (const cmd of commands) checkCommand(cmd.words, { cmd, depth, disguised, net: false }, state);
+  // After a cd, a relative path no longer says where it points.
+  if (commands.some((c) => c.words.some((w) => ['cd', 'pushd', 'popd'].includes(w.text))))
+    state.cwdMoved = true;
+  for (const cmd of commands) {
+    // Brace expansion can turn one word into any list of words.
+    if ([...cmd.words, ...cmd.writes].some((w) => BRACE.test(w.mask))) deny(state, REASON.brace);
+    if (cmd.writes.some((w) => safetyTouch(w, state) === 'inside')) ask(state, REASON.safetyBash);
+    checkCommand(cmd.words, { cmd, depth, disguised, net: false }, state);
+  }
 }
 
 // ctx.disguised: the command was reached through a wrapper, a path or another
@@ -538,6 +600,9 @@ function checkCommand(allWords, ctx, state) {
   const hasPath = head.text.includes('/');
   const inner = { ...ctx, disguised: true };
   const sameButDisguised = hasPath ? inner : ctx;
+
+  if (RUNS_STRING.has(name)) return deny(state, REASON.runsString);
+  if (!ctx.net) checkSafetyArgs(name, args, state);
 
   if (name === 'rm') return checkRm(args, sameButDisguised, state);
   if (name === 'git') return checkGit(args, state);
@@ -585,12 +650,14 @@ function checkCommand(allWords, ctx, state) {
     return;
   }
 
-  // Safety net for wrappers this hook does not know (watch, flock, busybox...):
-  // a guarded command name among the arguments is checked as a command. Only a
-  // deny counts here, so `which git` or `ls /bin/rm` stay untouched.
+  // Safety net for wrappers this hook does not know: a guarded command name,
+  // a shell or eval among the arguments is checked as a command. Only a deny
+  // counts here, so `which git` or `ls /bin/rm` stay untouched.
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a.exp || isOption(a.text) || !GUARDED.has(baseName(a.text))) continue;
+    const base = baseName(a.text);
+    if (a.exp || isOption(a.text)) continue;
+    if (!GUARDED.has(base) && !SHELLS.has(base) && base !== 'eval') continue;
     const askBefore = state.ask;
     checkCommand(args.slice(i), { ...inner, net: true }, state);
     state.ask = askBefore;
@@ -598,7 +665,6 @@ function checkCommand(allWords, ctx, state) {
 }
 
 function checkRm(args, ctx, state) {
-  if (args.some((a) => BRACE.test(a.mask))) return deny(state, REASON.brace);
   for (const a of args) {
     const t = a.text;
     if (t === '--') break;
@@ -613,6 +679,13 @@ function checkRm(args, ctx, state) {
 const GIT_GLOBAL_VALUES = ['-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'];
 const COMMIT_VALUES = ['--message', '--file', '--author', '--date', '--reuse-message', '--reedit-message', '--fixup', '--squash', '--template', '--cleanup', '--trailer', '--pathspec-from-file'];
 const PUSH_VALUES = ['--repo', '--receive-pack', '--exec', '--push-option'];
+// Subcommands that do not change files in the working tree.
+const GIT_READS = new Set([
+  'add', 'annotate', 'blame', 'branch', 'cat-file', 'check-ignore', 'commit', 'config', 'count-objects',
+  'describe', 'diff', 'diff-tree', 'fetch', 'for-each-ref', 'grep', 'help', 'log', 'ls-files', 'ls-tree',
+  'merge-base', 'name-rev', 'push', 'reflog', 'remote', 'rev-list', 'rev-parse', 'shortlog', 'show',
+  'show-ref', 'status', 'tag', 'version', 'whatchanged',
+]);
 
 function checkGit(args, state) {
   let i = 0;
@@ -632,8 +705,13 @@ function checkGit(args, state) {
   if (options.some((a) => abbreviates(a.text, '--no-verify', 8)))
     return deny(state, REASON.noVerify);
 
+  // `git apply` writes whatever files the patch names. Other subcommands that
+  // are not known to leave the working tree alone ask when given a safety path.
+  if (sub.text === 'apply') ask(state, REASON.safetyBash);
+  else if (!GIT_READS.has(sub.text) && rest.some((a) => safetyTouch(a, state)))
+    ask(state, REASON.safetyBash);
+
   if (sub.text === 'commit') {
-    if (options.some((a) => BRACE.test(a.mask))) return deny(state, REASON.brace);
     for (let k = 0; k < options.length; k++) {
       const t = options[k].text;
       if (COMMIT_VALUES.includes(t)) k++;
@@ -648,7 +726,6 @@ function checkGit(args, state) {
       }
     }
   } else if (sub.text === 'push') {
-    if (rest.some((a) => BRACE.test(a.mask))) return deny(state, REASON.brace);
     if (rest.some((a) => a.text.startsWith('+'))) return deny(state, REASON.forcePush);
     for (let k = 0; k < options.length; k++) {
       const t = options[k].text;
@@ -667,16 +744,21 @@ function checkGit(args, state) {
       }
     }
   } else if (sub.text === 'config') {
-    if (rest.some((a) => BRACE.test(a.mask))) return deny(state, REASON.brace);
-    if (rest.some((a) => a.text.toLowerCase().startsWith('core.hookspath')))
-      return deny(state, REASON.hooksPath);
+    // core.* holds hooksPath, sshCommand, pager and editor; include.* pulls in
+    // another config file; an alias can run a shell command. Reading them is
+    // denied too: telling a read from a write would need deeper parsing.
+    const risky = (a) =>
+      a.exp ||
+      GLOB.test(a.mask) ||
+      /^(core|include|includeif|alias)(\.|$)/i.test(a.text) ||
+      ['-e', '--edit', 'edit'].includes(a.text);
+    if (rest.some(risky)) return deny(state, REASON.gitConfigKey);
   }
 }
 
 function checkWrangler(args, state) {
   for (const a of args) {
     if (a.text === '--') break;
-    if (BRACE.test(a.mask)) return deny(state, REASON.brace);
     if (['deploy', 'secret', 'publish'].includes(a.text)) return deny(state, REASON.deploy);
   }
 }
@@ -705,19 +787,33 @@ function checkNpm(name, hasPath, args, ctx, state) {
   }
   if (name === 'npx') return checkPackageRun(args, ctx, state);
 
-  const firstPlain = (from) => {
-    let i = from;
-    while (i < args.length && args[i].text.startsWith('-')) i++;
-    return i;
-  };
-  const subAt = firstPlain(0);
-  const sub = args[subAt]?.text;
-  if (['run', 'run-script', 'rum', 'urn'].includes(sub)) {
-    if (args[firstPlain(subAt + 1)]?.text === 'deploy') deny(state, REASON.deploy);
-  } else if (sub === 'exec' || sub === 'x') {
-    checkPackageRun(args.slice(subAt + 1), ctx, state);
+  // The subcommand must be the first word and the script name the second, both
+  // plain text. An option in front may take the next word as its value, and a
+  // variable may expand to nothing, so either would shift what npm runs.
+  const sub = args[0];
+  if (!sub) return;
+  if (sub.exp) return deny(state, REASON.npmForm);
+  if (sub.text.startsWith('-')) {
+    // Options alone are fine: npm -v, npm --version.
+    if (args.some((a) => a.exp || !a.text.startsWith('-'))) deny(state, REASON.npmForm);
+    return;
+  }
+  // npm also accepts shortened subcommand names.
+  const short = (full) => sub.text.length >= 2 && full.startsWith(sub.text);
+  if (short('run-script') || ['rum', 'urn'].includes(sub.text)) {
+    const script = args[1];
+    if (!script) return;
+    if (script.exp || script.text.startsWith('-')) return deny(state, REASON.npmForm);
+    if (script.text === 'deploy') deny(state, REASON.deploy);
+  } else if (sub.text === 'x' || short('exec')) {
+    checkPackageRun(args.slice(1), ctx, state);
+  } else if (sub.text === 'set' || (['config', 'c'].includes(sub.text) && !['get', 'list', 'ls'].includes(args[1]?.text))) {
+    // Can write .npmrc without naming it.
+    ask(state, REASON.safetyBash);
   }
 }
+
+const NPX_FLAGS = ['-y', '--yes', '-n', '--no', '--no-install', '-q', '--quiet', '--silent', '--ignore-existing'];
 
 // npx <pkg> ... and npm exec <pkg> ...: check what the package command would run.
 function checkPackageRun(args, ctx, state) {
@@ -735,6 +831,8 @@ function checkPackageRun(args, ctx, state) {
     if (t.startsWith('--call=')) return checkScript(t.slice(7), state, ctx.depth + 1, true);
     if (['-p', '--package', '-w', '--workspace'].includes(t)) i++;
     else if (!t.startsWith('-')) break;
+    // Any other option might take the next word as its value.
+    else if (!NPX_FLAGS.includes(t) && !/^--(package|workspace)=/.test(t)) return deny(state, REASON.npmForm);
   }
   const pkg = args[i];
   if (!pkg) return;
@@ -772,6 +870,7 @@ function checkEnv(args, inner, state) {
 
 function checkShell(args, ctx, state) {
   let hasC = false;
+  let hasS = false; // -s: commands come from stdin, the words after are arguments
   let i = 0;
   for (; i < args.length; i++) {
     const t = args[i].text;
@@ -783,6 +882,7 @@ function checkShell(args, ctx, state) {
       if (t === '--rcfile' || t === '--init-file') i++;
     } else if ((t.startsWith('-') || t.startsWith('+')) && t.length > 1) {
       if (t.startsWith('-') && t.includes('c')) hasC = true;
+      if (t.startsWith('-') && t.includes('s')) hasS = true;
       if (/[oO]$/.test(t)) i++;
     } else break;
   }
@@ -791,15 +891,31 @@ function checkShell(args, ctx, state) {
     if (first) checkScript(first.text, state, ctx.depth + 1, true);
     return;
   }
-  if (first) return; // a script file: the hook cannot see inside it
+  if (first?.procsub) return deny(state, REASON.shellStdin); // bash <(...)
+  if (first && !hasS && !STDIN_FILE.test(first.text)) {
+    // A script file: the hook cannot see inside it. Its arguments may name a
+    // safety path.
+    if (args.slice(i + 1).some((a) => safetyTouch(a, state))) ask(state, REASON.safetyBash);
+    return;
+  }
+  if (ctx.net) return; // only a shell's name among another command's arguments
   const { heredocs, herestrings } = ctx.cmd;
   if (heredocs.length === 0 && herestrings.length === 0) return deny(state, REASON.shellStdin);
   for (const body of heredocs) checkScript(body, state, ctx.depth + 1, true);
   for (const w of herestrings) checkScript(w.text, state, ctx.depth + 1, true);
 }
 
-function decideCommand(command) {
-  const state = { deny: null, ask: null, sawNpm: false, setsPath: false, shims: null, home: os.homedir() };
+function decideCommand(command, cwd) {
+  const state = {
+    deny: null,
+    ask: null,
+    sawNpm: false,
+    setsPath: false,
+    shims: null,
+    home: os.homedir(),
+    cwd,
+    cwdMoved: false,
+  };
   checkScript(command, state, 0, false);
   if (state.sawNpm && state.setsPath) deny(state, REASON.npmPath);
   if (state.deny) return { decision: 'deny', reason: state.deny };
@@ -875,6 +991,131 @@ function requiredString(value) {
   return value;
 }
 
+const workingFolder = (input) =>
+  typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : process.cwd();
+
+// ---- Bash commands that may write to the safety setup
+
+// .claude/ is not in this list: the sandbox already write-protects it.
+const BASH_SAFETY = [
+  ['.github', true],
+  ['.githooks', true],
+  ['CLAUDE.md', false],
+  ['wrangler.jsonc', false],
+  ['.npmrc', false],
+];
+// A safety name inside a longer string, such as code or a path with a variable.
+const SAFETY_MENTION = /(^|[^\w.-])(\.github|\.githooks|CLAUDE\.md|wrangler\.jsonc|\.npmrc)($|[^\w.-])/;
+const WILDCARD = /[*?[]/;
+// Stands in for "." so that a wildcard also matches names that start with a dot.
+const DOT = '·';
+const dotless = (text) => text.replaceAll('.', DOT);
+
+// Commands that only read the files they are given.
+const READERS = new Set([
+  '[', '[[', 'basename', 'cat', 'cmp', 'cut', 'df', 'diff', 'dirname', 'du', 'echo', 'egrep', 'fgrep',
+  'file', 'grep', 'head', 'jq', 'less', 'ls', 'md5sum', 'nl', 'od', 'printf', 'readlink', 'realpath', 'rg',
+  'sha256sum', 'stat', 'tail', 'test', 'tree', 'type', 'wc', 'which', 'wrangler',
+]);
+// The first argument of these is the script they run, not a file they write.
+const INTERPRETERS = new Set(['node', 'python', 'python3', 'deno', 'bun', 'tsx', 'ruby', 'perl', 'php']);
+// Checked where the command they wrap is checked.
+const UNWRAPPED = new Set(['git', 'npm', 'npx', 'command', 'env', 'timeout', 'eval', ...SHELLS, ...Object.keys(WRAPPER_VALUES)]);
+
+function isReader(name, args) {
+  if (READERS.has(name)) return true;
+  if (name === 'sed') return !args.some((a) => /^(--i|-[^-]*i)/.test(a.text)); // -i, -ni, --in-place
+  if (name === 'find')
+    return !args.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a.text));
+  return false;
+}
+
+function segmentMatches(pattern, name) {
+  if (!WILDCARD.test(pattern)) return pattern === name;
+  try {
+    return path.matchesGlob(dotless(name), dotless(pattern));
+  } catch {
+    return true;
+  }
+}
+
+// 'inside': the path is, or is under, a safety path. 'above': it is a folder
+// that holds one. Wildcards in the path are matched one segment at a time.
+function safetyRelation(text, cwd) {
+  if (text === '') return null;
+  const expanded = text === '~' || text.startsWith('~/') ? path.join(os.homedir(), text.slice(1)) : text;
+  const abs = path.resolve(cwd, expanded);
+  const forms = WILDCARD.test(text) ? [abs] : [...new Set([abs, realish(abs)])];
+  let above = false;
+  for (const form of forms) {
+    const all = form.split('/').filter(Boolean);
+    const open = all.indexOf('**'); // "**" can stand for any number of folders
+    const given = open === -1 ? all : all.slice(0, open);
+    for (const root of projectRoots()) {
+      for (const [name, isFolder] of BASH_SAFETY) {
+        const safe = [...root.split('/').filter(Boolean), name];
+        const shared = Math.min(given.length, safe.length);
+        let same = true;
+        for (let i = 0; i < shared && same; i++) same = segmentMatches(given[i], safe[i]);
+        if (!same) continue;
+        if (given.length < safe.length) {
+          if (open !== -1) return 'inside';
+          above = true;
+        } else if (given.length === safe.length || isFolder) return 'inside';
+      }
+    }
+  }
+  return above ? 'above' : null;
+}
+
+// Whether one word of a command may point at the safety setup.
+function safetyTouch(word, state) {
+  const text = word.text;
+  const codeLike = word.exp || /[\s'"();,]/.test(text);
+  if ((codeLike || state.cwdMoved) && SAFETY_MENTION.test(text)) return 'inside';
+  if (codeLike) return null;
+  const value = text.includes('=') ? text.slice(text.indexOf('=') + 1) : ''; // of=FILE, --out=FILE
+  return safetyRelation(text, state.cwd) ?? safetyRelation(value, state.cwd);
+}
+
+// Asks when a command that may write is given a safety path. Whether it really
+// writes is not worked out: any command not known to be read-only counts.
+function checkSafetyArgs(name, args, state) {
+  if (UNWRAPPED.has(name)) return;
+  if (name === 'patch') return ask(state, REASON.safetyBash); // writes the files its input names
+  if (name === 'cd' || name === 'pushd') {
+    if (args.some((a) => safetyTouch(a, state) === 'inside')) ask(state, REASON.safetyBash);
+    return;
+  }
+  if (isReader(name, args)) return;
+  const own = INTERPRETERS.has(name) && args[0] && !isOption(args[0].text) ? args.slice(1) : args;
+  if (own.some((a) => safetyTouch(a, state))) ask(state, REASON.safetyBash);
+}
+
+// ---- Grep and Glob patterns that could match a secret file
+
+const SECRET_SAMPLES = ['.env', '.env.local', '.dev.vars'];
+
+function globMayMatchSecret(glob) {
+  if (glob.startsWith('!')) return true; // "everything except ..."
+  const pattern = glob.replace(/^(\.?\/)+/, '');
+  const segments = pattern.split('/');
+  const firstWild = segments.findIndex((s) => /[*?[{\\]/.test(s));
+  const folder = segments.slice(0, firstWild === -1 ? segments.length - 1 : firstWild);
+  // A pattern without a folder may be matched against the file name at any depth.
+  const patterns = [pattern, `**/${pattern}`].map(dotless);
+  try {
+    return SECRET_SAMPLES.some((name) =>
+      [0, 1, 2, 3, 4, 5, 6, 7].some((depth) => {
+        const sample = dotless([...folder, 'a/'.repeat(depth) + name].join('/'));
+        return patterns.some((p) => path.matchesGlob(sample, p));
+      }),
+    );
+  } catch {
+    return true;
+  }
+}
+
 function decideFile(tool, toolInput, input) {
   const search = tool === 'Grep' || tool === 'Glob';
   let target;
@@ -882,7 +1123,8 @@ function decideFile(tool, toolInput, input) {
     target = optionalString(toolInput.path);
     const glob = optionalString(tool === 'Grep' ? toolInput.glob : toolInput.pattern);
     if (glob !== undefined) {
-      if (SECRET_IN_GLOB.test(glob)) return { decision: 'deny', reason: REASON.secretFile };
+      if (SECRET_IN_GLOB.test(glob) || globMayMatchSecret(glob))
+        return { decision: 'deny', reason: REASON.secretFile };
       if (TRANSCRIPT_AREA.test(glob) && !TOOL_RESULTS.test(glob))
         return { decision: 'deny', reason: REASON.transcript };
     }
@@ -891,8 +1133,7 @@ function decideFile(tool, toolInput, input) {
     target = requiredString(tool === 'NotebookEdit' ? toolInput.notebook_path : toolInput.file_path);
   }
 
-  const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : process.cwd();
-  const forms = pathForms(target, cwd);
+  const forms = pathForms(target, workingFolder(input));
   if (forms.some(isSecretPath)) return { decision: 'deny', reason: REASON.secretFile };
   if (forms.some(isTranscriptFile)) return { decision: 'deny', reason: REASON.transcript };
   // A folder search inside the transcript area would read transcripts.
@@ -919,7 +1160,7 @@ function decide(input) {
   if (commandTool) {
     // Monitor can watch a websocket instead of running a command.
     if (tool === 'Monitor' && toolInput.command === undefined && isObject(toolInput.ws)) return null;
-    return decideCommand(requiredString(toolInput.command));
+    return decideCommand(requiredString(toolInput.command), workingFolder(input));
   }
   return decideFile(tool, toolInput, input);
 }
