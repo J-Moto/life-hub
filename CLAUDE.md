@@ -24,6 +24,8 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Typecheck: `npm run typecheck`
 - Tests: `npm test`
 - Run npm test, npm run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
+- `git diff`, `git push`, `gh`, branch delete and a true `git status` run outside the sandbox.
+- Before a branch switch or pull, check `git diff --stat <from> <to> -- .claude`. If it lists `settings.json`, ask the owner to run the switch with `!`; in the sandbox it half-fails.
 
 ## Done means
 - Tests pass and typecheck passes. If a route changed, you also hit it locally with `wrangler dev` and showed the result. Docs- or CI-only changes need tests and typecheck only.
@@ -40,6 +42,8 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 
 ## Workflow
 - One feature per branch (`feat/<name>`), small commits. Code changes are test first (TDD skill); docs and config-only changes are not.
+- Edit files one at a time with the Edit tool, never through shell or Python scripts, so every diff is visible.
+- Before running any script you wrote, print it with `cat` for review. Never read session transcripts in `~/.claude`.
 - Before asking to merge: `/code-review medium`. Before merging security-related work: `/code-review high` and `/security-review`.
 - Never push, deploy or set secrets without asking.
 - Use cheaper models for chores (Haiku) and routine features (Sonnet). Token/auth code is written by the top model.
