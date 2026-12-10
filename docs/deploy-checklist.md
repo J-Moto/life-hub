@@ -6,6 +6,19 @@ Each build step adds its own checks below. Run every section up to the step that
 
 `<hub>` stands for the hub's workers.dev address. Don't write the real address, the email or any ID in this file: the repo is public.
 
+## Before every deploy
+
+- Deploy only from the owner's own WSL terminal, never from Claude Code.
+- Start from a clean, current main:
+  ```
+  git switch main && git pull
+  git status
+  ```
+  `git status` must say **up to date with 'origin/main'** and **nothing to commit, working tree clean**.
+- HEAD must be a commit on GitHub's main, merged through a PR: `git log -1 --oneline` matches the latest merge on GitHub.
+- Write that short commit hash in the Commit column of the record at the bottom.
+- After the deploy, run `git diff wrangler.jsonc`. If the only change is formatting, put it back: `git checkout main -- wrangler.jsonc`. If Wrangler added a resource ID, commit it through a PR (see "Before the first deploy").
+
 ## Before the first deploy (step 1a)
 
 The deployed hub must never be reachable without Access (F1). Use one of these two orders:
@@ -52,8 +65,8 @@ Checks 10, 12 and 13 are the ones step 2's "done when" names that can be run now
 
 One row per deploy.
 
-| Date | Step deployed | Checks run | Result | Notes |
-|---|---|---|---|---|
-| | | | | |
-| 2026-11-16 | 1a | 1–7 | All passed | Fail-closed order; Access enabled from the Worker's Access tab; GitHub only (instant auth) |
-| 2026-11-16 | 1b | Checks passed; ended-session check done | All passed | Revoked the session and confirmed a background request gets a 302 to the Access sign-in page; the page shows "Sign in again" |
+| Date | Commit | Step deployed | Checks run | Result | Notes |
+|---|---|---|---|---|---|
+| | | | | | |
+| 2026-11-16 | | 1a | 1–7 | All passed | Fail-closed order; Access enabled from the Worker's Access tab; GitHub only (instant auth) |
+| 2026-11-16 | | 1b | Checks passed; ended-session check done | All passed | Revoked the session and confirmed a background request gets a 302 to the Access sign-in page; the page shows "Sign in again" |
