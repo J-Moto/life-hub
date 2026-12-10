@@ -46,6 +46,7 @@
   "sandbox": {
     "enabled": true
   },
+  "autoMemoryEnabled": false,
   "enabledPlugins": {
     "security-guidance@claude-plugins-official": true
   }
