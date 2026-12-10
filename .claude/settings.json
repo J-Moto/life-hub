@@ -11,7 +11,15 @@
       "Bash(git log:*)",
       "Bash(git show:*)",
       "Bash(git branch)",
-      "Bash(git branch --show-current)"
+      "Bash(git branch --show-current)",
+      "Bash(git fetch)",
+      "Bash(git fetch --prune)",
+      "Bash(git fetch origin)",
+      "Bash(node -v)",
+      "Bash(npm -v)",
+      "Bash(claude --version)",
+      "WebFetch(domain:code.claude.com)",
+      "WebFetch(domain:docs.github.com)"
     ],
     "deny": [
       "Read(./.env)",
@@ -26,7 +34,50 @@
       "Read(~/.git-credentials)",
       "Bash(rm -rf:*)",
       "Bash(sudo:*)",
-      "Bash(chmod 777:*)"
+      "Bash(chmod 777:*)",
+      "Bash(wrangler deploy *)",
+      "Bash(wrangler secret *)",
+      "Bash(wrangler versions deploy *)",
+      "Bash(wrangler versions secret *)",
+      "Bash(wrangler pages deploy *)",
+      "Bash(npx wrangler deploy *)",
+      "Bash(npx wrangler secret *)",
+      "Bash(npx wrangler versions deploy *)",
+      "Bash(npx wrangler versions secret *)",
+      "Bash(npx wrangler pages deploy *)",
+      "Bash(./node_modules/.bin/wrangler deploy *)",
+      "Bash(./node_modules/.bin/wrangler secret *)",
+      "Bash(npm run deploy *)",
+      "Bash(npm run-script deploy *)",
+      "Bash(rm -r*)",
+      "Bash(rm -R*)",
+      "Bash(rm -fr*)",
+      "Bash(rm -fR*)",
+      "Bash(rm --recursive*)",
+      "Bash(rm * -r*)",
+      "Bash(rm * -R*)",
+      "Bash(rm * -fr*)",
+      "Bash(rm * -fR*)",
+      "Bash(rm * --recursive*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push --mirror*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git push * --mirror*)",
+      "Bash(git push * +*)",
+      "Bash(git * --no-verify)",
+      "Bash(git * --no-verify *)",
+      "Bash(git commit -n*)",
+      "Bash(git commit * -n*)",
+      "Bash(git -c *)",
+      "Bash(git --config-env*)",
+      "Bash(git config core.hooksPath*)",
+      "Bash(git config * core.hooksPath*)",
+      "Edit(~/.claude/settings.json)",
+      "Edit(~/.bashrc)",
+      "Edit(~/.safe-chain/**)",
+      "Read(~/.claude/projects/**/*.jsonl)"
     ],
     "ask": [
       "Bash(git push:*)",
@@ -40,11 +91,37 @@
       "Bash(npm exec:*)",
       "Bash(gh:*)",
       "Bash(curl:*)",
-      "Bash(wget:*)"
+      "Bash(wget:*)",
+      "Bash(rm *)",
+      "Edit(/.github/**)",
+      "Edit(/.githooks/**)",
+      "Edit(/.claude/**)",
+      "Edit(/CLAUDE.md)",
+      "Edit(/wrangler.jsonc)",
+      "Edit(/.npmrc)"
     ]
   },
   "sandbox": {
-    "enabled": true
+    "enabled": true,
+    "network": {
+      "allowedDomains": ["malware-list.aikido.dev"]
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor|Read|Edit|Write|NotebookEdit|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard.mjs"],
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
   },
   "autoMemoryEnabled": false,
   "enabledPlugins": {
