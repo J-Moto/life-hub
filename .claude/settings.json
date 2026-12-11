@@ -80,6 +80,7 @@
       "Read(~/.claude/projects/**/*.jsonl)"
     ],
     "ask": [
+      "Bash(dangerouslyDisableSandbox:true)",
       "Bash(git push:*)",
       "Bash(git -C:*)",
       "Bash(npx:*)",
