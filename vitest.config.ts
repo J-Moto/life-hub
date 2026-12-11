@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 
 export default defineConfig({
@@ -21,4 +21,8 @@ export default defineConfig({
       },
     }),
   ],
+  test: {
+    // The guard hook's tests use node:test, not Vitest: `node --test .claude/hooks/`.
+    exclude: [...configDefaults.exclude, ".claude/**"],
+  },
 });
