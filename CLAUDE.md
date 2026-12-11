@@ -25,7 +25,10 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 - Tests: `npm test`
 - Run npm test, npm run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
 - Run git from the repo folder; never use git -C.
+- `npm test` and `npm run typecheck` run inside the sandbox. The test pool takes its settings from `test/pool-options.ts` and reads no `.dev.vars`; when `wrangler.jsonc` changes, change that file too (`test/config-drift.test.ts` fails otherwise). `npm run dev` runs outside the sandbox.
 - `git diff`, `git push`, `gh`, branch delete and a true `git status` run outside the sandbox.
+- The guard hook denies `--no-index` and `--output` on git. It allows `git diff` only as a plain command on paths inside the repo: no wrapper (`env`, `xargs`, `bash -c`, `timeout`), no option before `diff`, no `GIT_` variable. Save a diff with a redirect.
+- The guard hook denies any Bash command that names `.env*` or `.dev.vars`, also inside a `-m` message, and any pattern it cannot read (`[[:class:]]`, an unclosed `[`). Put such text in a `cat` heredoc that makes a `-m`, `--body` or `--title` value, or in a file (`-F`, `--body-file`), and search for those names with the Grep tool.
 - Before a branch switch or pull, check `git diff --stat <from> <to> -- .claude`. If it lists `settings.json`, ask the owner to run the switch with `!`; in the sandbox it half-fails.
 
 ## Done means

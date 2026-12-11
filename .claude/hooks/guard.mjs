@@ -11,8 +11,10 @@
 // given, and it never opens a file: it only calls stat, realpath and access.
 //
 // Limits: this is text analysis. It cannot see inside a script file, a
-// $VARIABLE argument, or code handed to python -c / node -e. The sandbox is the
-// backstop for those.
+// $VARIABLE argument, or code handed to python -c / node -e. Nor can it see a
+// secret file's name that is put together from variables, or a command that
+// reads a whole folder without naming the file. The sandbox is the backstop
+// for those.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +28,12 @@ const REASON = {
   gitConfig: 'guard: overriding git config for one command is blocked',
   gitConfigKey:
     'guard: git config is limited to reads and to a short list of harmless keys; core.*, include.* and alias.* are blocked',
+  gitNoIndex: 'guard: git --no-index is blocked: it reads files outside the repository',
+  gitOutput: 'guard: git --output is blocked; redirect the output instead',
+  gitOutside:
+    'guard: git diff must be run plainly, on paths inside the repository: no wrapper, no GIT_ variable, no option before "diff"',
+  secretPattern:
+    'guard: a pattern with a [[:class:]] or an unclosed "[" cannot be checked against .env and .dev.vars names',
   comment: 'guard: a "#" inside (( )) or [[ ]] cannot be checked',
   heredocEnd: 'guard: a heredoc line that starts with its end marker and a ")" cannot be checked',
   deploy: 'guard: deploys and secret changes are blocked',
@@ -70,13 +78,17 @@ const GLOB = /[*?[]/;
 const WRITE_OPS = ['>', '>>', '>|', '&>', '&>>', '<>', '>&'];
 
 // writes: the targets of output redirects, kept for the safety-path check.
+// reads: the targets of every other redirect, kept for the secret-file check.
 // redirected: the command has a redirect of any kind. piped: it reads the
 // output of the command before it. stdinFile: its stdin comes from "<".
+// Set when the command ends: pipesOut (its output goes into a pipe) and sub
+// (how many $(...), backticks, <(...) or ( ... ) it sits inside).
 const newCommand = () => ({
   words: [],
   heredocs: [],
   herestrings: [],
   writes: [],
+  reads: [],
   redirected: false,
   piped: false,
   stdinFile: false,
@@ -96,6 +108,7 @@ class Parser {
     // body. If the parser misjudged where such a $(...) ends, the rest would be
     // read as plain text and never checked, so anything doubtful is denied there.
     this.hidden = 0;
+    this.sub = 0; // open $(...), backticks, <(...) and ( ... ) groups
   }
 
   parse() {
@@ -107,7 +120,21 @@ class Parser {
     const p = new Parser(src);
     p.depth = this.depth;
     p.hidden = this.hidden;
+    p.sub = this.sub;
     return p;
+  }
+
+  // Runs `read`, which parses one $(...) or backtick of the word `w`, and notes
+  // on the word the commands whose output becomes part of it.
+  substitution(w, read) {
+    const from = this.out.length;
+    this.sub++;
+    try {
+      read();
+    } finally {
+      this.sub--;
+    }
+    (w.subs ??= []).push(...this.out.slice(from).filter((c) => c.sub === this.sub + 1));
   }
 
   // Scans commands until the end of input, or until the ")" that closes the
@@ -151,6 +178,7 @@ class Parser {
       if (was === 'target') {
         const toDescriptor = targetOp === '>&' && /^(\d+|-)$/.test(w.text); // 2>&1, >&-
         if (WRITE_OPS.includes(targetOp) && !toDescriptor) cmd.writes.push(w);
+        else cmd.reads.push(w);
         return;
       }
       if (was === 'herestring') return void cmd.herestrings.push(w);
@@ -185,7 +213,9 @@ class Parser {
     const endCommand = () => {
       endWord();
       expect = null;
-      if (cmd.words.length > 0 || cmd.writes.length > 0) this.out.push(cmd);
+      cmd.sub = this.sub;
+      // A redirect alone is kept too: $(< file) reads the file.
+      if (cmd.words.length > 0 || cmd.writes.length > 0 || cmd.reads.length > 0) this.out.push(cmd);
       cmd = newCommand();
     };
 
@@ -270,7 +300,12 @@ class Parser {
           w.procsub = true;
           w.mask += 'Q';
           this.i += 2;
-          this.scan(true);
+          this.sub++;
+          try {
+            this.scan(true);
+          } finally {
+            this.sub--;
+          }
           continue;
         }
         if (c === '<' || c === '>' || (c === '&' && next === '>')) {
@@ -311,6 +346,8 @@ class Parser {
           continue;
         }
         if (c === '|') {
+          endWord();
+          if (next !== '|') cmd.pipesOut = true;
           endCommand();
           this.i += next === '|' || next === '&' ? 2 : 1;
           if (next !== '|') cmd.piped = true;
@@ -320,9 +357,11 @@ class Parser {
           endCommand();
           this.i++;
           if (inTest) this.noComment++;
+          this.sub++;
           try {
             this.scanGroup();
           } finally {
+            this.sub--;
             if (inTest) this.noComment--;
           }
           continue;
@@ -404,12 +443,15 @@ class Parser {
       } else if (c === '$' && text[k + 1] === '(') {
         const p = this.child(text.slice(k + 2));
         p.hidden++; // the rest of `text` is not scanned as commands
+        p.sub++;
         p.scanGroup();
         this.out.push(...p.out);
         k += 1 + p.i;
       } else if (c === '`') {
         const { inner, end } = backtickText(text, k);
-        this.out.push(...this.child(inner).parse());
+        const p = this.child(inner);
+        p.sub++;
+        this.out.push(...p.parse());
         k = end;
       }
     }
@@ -461,7 +503,7 @@ class Parser {
       this.i += 2;
       if (inDouble) this.hidden++;
       try {
-        this.scanGroup();
+        this.substitution(w, () => this.scanGroup());
       } finally {
         if (inDouble) this.hidden--;
       }
@@ -498,7 +540,8 @@ class Parser {
   readBacktick(w) {
     const { inner, end } = backtickText(this.s, this.i);
     this.i = end + 1;
-    this.out.push(...this.child(inner).parse());
+    // The child starts at this.sub, which substitution() has raised by one.
+    this.substitution(w, () => this.out.push(...this.child(inner).parse()));
     w.exp = true;
     w.text += '$()';
     w.mask += 'QQQ';
@@ -594,10 +637,41 @@ function checkScript(src, state, depth, disguised) {
   if (commands.some((c) => c.words.some((w) => ['cd', 'pushd', 'popd'].includes(w.text))))
     state.cwdMoved = true;
   for (const cmd of commands) {
+    const targets = [...cmd.writes, ...cmd.reads];
     // Brace expansion can turn one word into any list of words.
-    if ([...cmd.words, ...cmd.writes].some((w) => BRACE.test(w.mask))) deny(state, REASON.brace);
+    if ([...cmd.words, ...targets].some((w) => BRACE.test(w.mask))) deny(state, REASON.brace);
+    const secret =
+      cmd.words.map((w, k) => secretInWord(w, cmd.words[k - 1])).find(Boolean) ??
+      [...targets, ...cmd.herestrings].map((w) => secretInWord(w)).find(Boolean);
+    if (secret) deny(state, REASON[secret]);
+    if (cmd.words.some((w) => GIT_VARIABLE.test(w.text))) state.gitEnv = true;
     if (cmd.writes.some((w) => safetyTouch(w, state) === 'inside')) ask(state, REASON.safetyBash);
     checkCommand(cmd.words, { cmd, depth, disguised, net: false }, state);
+  }
+  // Last, because checkCommand marks the heredocs that make a message's text.
+  for (const cmd of commands)
+    if (cmd.heredocs.some(heredocNamesSecret) && !isPlainText(cmd)) deny(state, REASON.secretFile);
+}
+
+// A heredoc is plain text when `cat` prints it to the terminal or into a file,
+// or when it makes the value of a message option. Anywhere else its lines may
+// be used as file names or as code.
+function isPlainText(cmd) {
+  const head = cmd.words[0];
+  if (head === undefined || head.quoted || head.text !== 'cat') return false;
+  if (cmd.pipesOut || cmd.writes.some((w) => w.procsub)) return false;
+  return cmd.sub === 0 || cmd.message === true;
+}
+
+// The value of a message option is text, so the $(cat <<'EOF' ...) that makes
+// it may name any file. Marks the commands directly inside such a value.
+function markMessages(args, options) {
+  for (let k = 0; k < args.length; k++) {
+    const t = args[k].text;
+    const glued = options.some((o) => o.startsWith('--') && t.startsWith(`${o}=`));
+    const cluster = options.includes('-m') && /^-[A-Za-z]*m$/.test(t); // -am
+    const value = glued ? args[k] : options.includes(t) || cluster ? args[k + 1] : undefined;
+    for (const cmd of value?.subs ?? []) cmd.message = true;
   }
 }
 
@@ -632,9 +706,10 @@ function checkCommand(allWords, ctx, state) {
 
   if (RUNS_STRING.has(name)) return deny(state, REASON.runsString);
   if (!ctx.net) checkSafetyArgs(name, args, state);
+  if (name === 'gh') markMessages(args, ['--body', '-b', '--title', '-t', '--notes']);
 
   if (name === 'rm') return checkRm(args, sameButDisguised, state);
-  if (name === 'git') return checkGit(args, state);
+  if (name === 'git') return checkGit(args, ctx, state);
   if (name === 'wrangler') return checkWrangler(args, state);
   if (name === 'npm' || name === 'npx') return checkNpm(name, hasPath, args, ctx, state);
 
@@ -664,6 +739,7 @@ function checkCommand(allWords, ctx, state) {
   if (name === 'find') {
     for (let i = 0; i < args.length; i++) {
       if (!['-exec', '-execdir', '-ok', '-okdir'].includes(args[i].text)) continue;
+      if (args[i].text.endsWith('dir')) state.cwdMoved = true; // runs in the folder of each match
       const tail = [];
       for (i++; i < args.length && args[i].text !== ';' && args[i].text !== '+'; i++)
         tail.push(args[i]);
@@ -717,7 +793,29 @@ const GIT_READS = new Set([
   'show-ref', 'status', 'tag', 'version', 'whatchanged',
 ]);
 
-function checkGit(args, state) {
+// --output and what git may accept as a short form of it. Not --output-indicator-*.
+const GIT_OUTPUT = /^--out(p(ut?)?)?(=|$)/;
+
+// A GIT_ variable named anywhere in a word: GIT_DIR=x, export GIT_DIR, read GIT_DIR.
+const GIT_VARIABLE = /(^|[^A-Za-z0-9_])GIT_[A-Z]/;
+
+// `git diff` compares any two files, tracked or not, without --no-index when a
+// path points outside the repository or when git runs outside one. So the
+// repository git finds from the working folder must be in the project, and
+// every path must stay inside that repository. A word with a variable in it
+// cannot be placed and counts as outside.
+function diffLeavesRepo(rest, state) {
+  if (state.cwdMoved) return true;
+  const top = repoTop(state.cwd);
+  if (top === null || !insideProject(top)) return true;
+  return rest.some((a) => {
+    if (a.text.startsWith('-')) return false;
+    const expanded = a.exp ? null : expandTilde(a.text, state.cwd);
+    return expanded === null || !isWithin(top, path.resolve(state.cwd, expanded));
+  });
+}
+
+function checkGit(args, ctx, state) {
   let i = 0;
   for (; i < args.length; i++) {
     const t = args[i].text;
@@ -734,6 +832,22 @@ function checkGit(args, state) {
 
   if (options.some((a) => abbreviates(a.text, '--no-verify', 8)))
     return deny(state, REASON.noVerify);
+
+  // On every subcommand: --no-index reads files outside the repository, tracked
+  // or not, and --output writes any file. git diff, log and show are allowed
+  // without a prompt and run outside the sandbox.
+  if (options.some((a) => abbreviates(a.text, '--no-index', 6)))
+    return deny(state, REASON.gitNoIndex);
+  if (options.some((a) => GIT_OUTPUT.test(a.text))) return deny(state, REASON.gitOutput);
+  // git diff only as a plain command: a wrapper may add paths or change the
+  // folder, and an option before "diff" or a GIT_ variable (checked at the end,
+  // wherever it is set) may move the repository.
+  if (sub.text === 'diff') {
+    state.gitDiff = true;
+    if (i > 0 || ctx.disguised || ctx.net || diffLeavesRepo(rest, state))
+      return deny(state, REASON.gitOutside);
+  }
+  if (['commit', 'tag', 'merge'].includes(sub.text)) markMessages(rest, ['-m', '--message']);
 
   // `git apply` writes whatever files the patch names. Other subcommands that
   // are not known to leave the working tree alone ask when given a safety path.
@@ -913,6 +1027,8 @@ function checkEnv(args, inner, state) {
     }
     if (t.startsWith('--split-string=')) return checkScript(t.slice(15), state, inner.depth + 1, true);
     if (t.startsWith('-S')) return checkScript(t.slice(2), state, inner.depth + 1, true);
+    // -C DIR, -CDIR, --chdir=DIR and its short forms down to --c
+    if (/^-C/.test(t) || abbreviates(t.split('=')[0], '--chdir', 3)) state.cwdMoved = true;
     if (['-u', '--unset', '-C', '--chdir'].includes(t)) {
       i++;
       continue;
@@ -979,9 +1095,12 @@ function decideCommand(command, cwd) {
     home: os.homedir(),
     cwd,
     cwdMoved: false,
+    gitDiff: false,
+    gitEnv: false,
   };
   checkScript(command, state, 0, false);
   if (state.sawNpm && state.setsPath) deny(state, REASON.npmPath);
+  if (state.gitDiff && state.gitEnv) deny(state, REASON.gitOutside);
   if (state.deny) return { decision: 'deny', reason: state.deny };
   if (state.ask) return { decision: 'ask', reason: state.ask };
   return null;
@@ -1036,6 +1155,27 @@ function projectRoots() {
       ? path.resolve(fromEnv)
       : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   return [...new Set([root, realish(root)])];
+}
+
+// True for `folder` and anything under it, after symlinks.
+function isWithin(folder, p) {
+  const rel = path.relative(folder, realish(p));
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+const insideProject = (p) => projectRoots().some((root) => isWithin(root, p));
+
+// The folder git takes as the repository for a command run in `cwd`: the
+// nearest one, going up, that holds a .git entry. Null when there is none.
+function repoTop(cwd) {
+  for (let dir = realish(cwd); ; dir = path.dirname(dir)) {
+    try {
+      fs.statSync(path.join(dir, '.git'));
+      return dir;
+    } catch {
+      if (path.dirname(dir) === dir) return null;
+    }
+  }
 }
 
 function isSafetyPath(p) {
@@ -1207,12 +1347,179 @@ function checkSafetyArgs(name, args, state) {
   if (own.some((a) => safetyTouch(a, state))) ask(state, REASON.safetyBash);
 }
 
+// ---- Bash words that name a secret file
+
+// ".env" or ".dev.vars" at the start of a word, or after a character that
+// cannot belong to a longer file name: /.env, =.env, @.env, '.env'. Not
+// process.env and not my.env.
+const SECRET_MENTION = /(^|[^a-z0-9_.])\.(env|dev\.vars)/i;
+// Every secret file's name starts with one of these.
+const SECRET_PREFIXES = ['.env', '.dev.vars'];
+// Whole names, for a pattern that starts with a wildcard: *.vars, *.local.
+const SECRET_NAMES = [
+  '.env', '.env.local', '.env.production', '.env.development',
+  '.dev.vars', '.dev.vars.local', '.dev.vars.production',
+];
+// Where one word may hold several names or patterns: a path, --opt=VALUE, code.
+const SOFT_BREAK = `=:,;@'"()<>|&`;
+// Options whose value is matched against file names by the command itself.
+const FILE_PATTERN_OPTION = /^(-i?(name|path|wholename)|--include|-g|--glob|--iglob)$/;
+const FILE_PATTERN_GLUED = /^(--(include|glob|iglob)=|-g.)/;
+
+// Index of the "]" that closes the bracket opened at `open`, or -1. A "]"
+// right after "[", "[!" or "[^" is a member, not the end.
+function bracketEnd(s, open) {
+  let k = open + 1;
+  if (s[k] === '!' || s[k] === '^') k++;
+  if (s[k] === ']') k++;
+  return s.indexOf(']', k);
+}
+
+// Cuts a text into the pieces that may each be a file name or a pattern. A
+// closed [...] is never cut, whatever it holds.
+function patternPieces(text) {
+  const out = [''];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const close = c === '[' ? bracketEnd(text, i) : -1;
+    if (close !== -1) {
+      out[out.length - 1] += text.slice(i, close + 1);
+      i = close;
+    } else if (c === '/' || /\s/.test(c) || SOFT_BREAK.includes(c)) out.push('');
+    else out[out.length - 1] += c;
+  }
+  return out;
+}
+
+function bracketTest(region) {
+  const negated = region[1] === '!' || region[1] === '^';
+  const members = region.slice(negated ? 2 : 1, -1).replace(/[\\\]^]/g, '\\$&');
+  try {
+    const one = new RegExp(`^[${negated ? '^' : ''}${members}]$`, 'i');
+    return (ch) => one.test(ch);
+  } catch {
+    return () => true;
+  }
+}
+
+// One piece as a list of parts: '*', or a test for a single character. Null
+// when the hook cannot read it: a bracket with a [:class:], [.x.] or [=x=]
+// inside, or a "[" that is never closed. A lone "[", "[[" or "[]" is a test
+// command or an empty index and stays plain text.
+function patternParts(piece) {
+  const parts = [];
+  for (let i = 0; i < piece.length; i++) {
+    const c = piece[i];
+    if (c === '*') {
+      if (parts.at(-1) !== '*') parts.push('*');
+    } else if (c === '?') parts.push(() => true);
+    else if (c === '[') {
+      const close = bracketEnd(piece, i);
+      if (close === -1) {
+        if (/[^[\]]/.test(piece.slice(i + 1))) return null;
+        parts.push((ch) => ch === '[');
+        continue;
+      }
+      const region = piece.slice(i, close + 1);
+      if (/\[[:.=][^[\]]*[:.=]\]$/.test(region.slice(1))) return null;
+      parts.push(bracketTest(region));
+      i = close;
+    } else parts.push((ch) => ch === c.toLowerCase());
+  }
+  return parts;
+}
+
+// Whether the parts can match `name`: all of it, or with `asPrefix` any longer
+// name that starts with it. Wildcards also match a dot, except that in the
+// prefix form a "*" does not stand for the name's first character: otherwise
+// "*.ts" would count, since it matches ".env.ts".
+function partsMatch(parts, name, asPrefix) {
+  const dead = new Set();
+  const from = (i, j) => {
+    if (asPrefix && j === name.length) return true;
+    if (i === parts.length) return j === name.length;
+    const key = i * 64 + j;
+    if (dead.has(key)) return false;
+    dead.add(key);
+    const part = parts[i];
+    if (part === '*')
+      return from(i + 1, j) || (j < name.length && !(asPrefix && j === 0) && from(i, j + 1));
+    return j < name.length && part(name[j]) && from(i + 1, j + 1);
+  };
+  return from(0, 0);
+}
+
+const startsSecretName = (parts) => SECRET_PREFIXES.some((p) => partsMatch(parts, p, true));
+const couldBeSecret = (parts) =>
+  startsSecretName(parts) || SECRET_NAMES.some((name) => partsMatch(parts, name, false));
+
+// Whether one word of a command names a .env or .dev.vars file, in any spelling
+// the hook can read: quotes and backslashes are gone, and a wildcard counts
+// when it could match such a name. The word may be a path, an option with a
+// value or a piece of code. Variables are not followed. Returns the key of the
+// reason to deny, or null. `before` is the word in front, if any.
+function secretInWord(word, before) {
+  const text = word.text.replaceAll('\\', '');
+  // -T.env: a short option with its value glued on.
+  const texts = /^-[a-z0-9]+\./i.test(text) ? [text, text.replace(/^-[a-z0-9]+/i, '')] : [text];
+  if (texts.some((t) => SECRET_MENTION.test(t))) return 'secretFile';
+  if (!WILDCARD.test(text)) return null;
+  const shellExpands = WILDCARD.test(word.mask); // a wildcard outside quotes
+  const filePattern =
+    (before !== undefined && FILE_PATTERN_OPTION.test(before.text)) || FILE_PATTERN_GLUED.test(text);
+  for (const piece of texts.flatMap(patternPieces)) {
+    // "*" and "??" name everything, not a secret file; a shell's own "*" skips
+    // dot files.
+    if (!WILDCARD.test(piece) || /^[*?]+$/.test(piece)) continue;
+    const parts = patternParts(piece);
+    if (parts === null) return 'secretPattern';
+    if (!couldBeSecret(parts)) continue;
+    // ".*" in quotes is far more often a regular expression than a file
+    // pattern, unless the command matches it against file names.
+    const regexLike = /^[.*?]+$/.test(piece) && piece.includes('*') && !shellExpands && !filePattern;
+    if (!regexLike) return 'secretFile';
+  }
+  return null;
+}
+
+// A heredoc body: a secret file's name, or a pattern that could match one.
+function heredocNamesSecret(body) {
+  const text = body.replaceAll('\\', '');
+  if (SECRET_MENTION.test(text)) return true;
+  return patternPieces(text).some((piece) => {
+    if (!WILDCARD.test(piece) || /^[.*?]+$/.test(piece)) return false;
+    const parts = patternParts(piece);
+    return parts !== null && couldBeSecret(parts);
+  });
+}
+
 // ---- Grep and Glob patterns that could match a secret file
 
-const SECRET_SAMPLES = ['.env', '.env.local', '.dev.vars'];
+// {a,b} alternatives written out. Null when there are too many to check.
+function expandBraces(pattern, budget = { left: 256 }) {
+  const m = /\{([^{}]*)\}/.exec(pattern);
+  if (!m) return --budget.left < 0 ? null : [pattern];
+  const out = [];
+  for (const alternative of m[1].split(',')) {
+    const rest = pattern.slice(0, m.index) + alternative + pattern.slice(m.index + m[0].length);
+    const forms = expandBraces(rest, budget);
+    if (forms === null) return null;
+    out.push(...forms);
+  }
+  return out;
+}
+
+// A path segment of a glob that could match a name starting with .env or .dev.vars.
+function segmentStartsSecret(segment) {
+  if (!WILDCARD.test(segment)) return false;
+  const parts = patternParts(segment);
+  return parts === null || startsSecretName(parts);
+}
 
 function globMayMatchSecret(glob) {
   if (glob.startsWith('!')) return true; // "everything except ..."
+  const forms = expandBraces(glob.replaceAll('\\', ''));
+  if (forms === null || forms.some((form) => form.split('/').some(segmentStartsSecret))) return true;
   const pattern = glob.replace(/^(\.?\/)+/, '');
   const segments = pattern.split('/');
   const firstWild = segments.findIndex((s) => /[*?[{\\]/.test(s));
@@ -1220,7 +1527,7 @@ function globMayMatchSecret(glob) {
   // A pattern without a folder may be matched against the file name at any depth.
   const patterns = [pattern, `**/${pattern}`].map(dotless);
   try {
-    return SECRET_SAMPLES.some((name) =>
+    return SECRET_NAMES.some((name) =>
       [0, 1, 2, 3, 4, 5, 6, 7].some((depth) => {
         const sample = dotless([...folder, 'a/'.repeat(depth) + name].join('/'));
         return patterns.some((p) => path.matchesGlob(sample, p));
