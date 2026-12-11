@@ -1,3 +1,9 @@
+// A file's text, loaded by Vite. test/config-drift.test.ts reads wrangler.jsonc this way.
+declare module "*.jsonc?raw" {
+  const text: string;
+  export default text;
+}
+
 // Tell TypeScript which bindings tests can see through `env` from "cloudflare:workers".
 declare namespace Cloudflare {
   interface Env {
