@@ -1206,6 +1206,118 @@ describe('review fixes: everyday commands still pass', opts, () => {
   }
 });
 
+// ---------------------------------------------------------------- deferred fixes
+
+// Findings that earlier reviews left for later.
+describe('deferred 1: a wildcard or variable in a word that cannot be placed asks', opts, () => {
+  askAll([
+    // next to a variable
+    'sed -i s/a/b/ "$PWD"/.npmr?',
+    'echo x > "$PWD"/CLAUDE.m[d]',
+    'cp /dev/null "${ROOT}/.gith*/pre-commit"',
+    'tee "$(pwd)/.npmr?" < /dev/null',
+    'dd if=/dev/null of="$PWD"/wrangler.json?',
+    // the variable is part of the name
+    'echo x > $X.npmrc',
+    'echo x > "$HOME/life-hub/.npm$S"',
+    // after a cd
+    'cd docs && sed -i s/a/b/ ../CLAUDE.m*',
+    'cd src && truncate -s 0 ../wrangler.json?',
+    'cd docs && sed -i s/a/b/ ../*.md',
+    // a home folder the hook cannot know
+    'sed -i s/a/b/ ~-/CLAUDE.m*',
+  ]);
+  passAll([
+    'sed -i s/a/b/ "$PWD"/src/*.ts',
+    'rm "$TMPDIR"/*.log',
+    'echo x > "$TMPDIR"/my.npmr?',
+    'cp src/a.ts "$TMPDIR"',
+    'cd docs && sed -i s/a/b/ ../README.m*',
+    'cd docs && sed -i s/a/b/ ../*.txt',
+    // reading is not writing
+    'cat "$PWD"/.npmr?',
+    'cd docs && ls ../CLAUDE.m*',
+  ]);
+});
+
+describe('deferred 2: a folder change through an option is treated like cd', opts, () => {
+  askAll([
+    'git -C docs checkout -- ../CLAUDE.md',
+    'git -C docs restore ../CLAUDE.m*',
+    'git -C .github checkout -- dependabot.yml',
+    'env -C docs sed -i s/a/b/ ../CLAUDE.m*',
+    'env -C .githooks truncate -s 0 pre-commit',
+    'env -C.github truncate -s 0 dependabot.yml',
+    'env --chdir=.github truncate -s 0 dependabot.yml',
+    'env -iC .github truncate -s 0 dependabot.yml',
+    'sudo -D docs sed -i s/a/b/ ../CLAUDE.md',
+    'sudo --chdir=docs sed -i s/a/b/ ../CLAUDE.md',
+    'sudo -D .github truncate -s 0 dependabot.yml',
+    'sudo -u nobody -D .github truncate -s 0 dependabot.yml',
+    'sudo -R docs sed -i s/a/b/ ../CLAUDE.md',
+    // git with its repository or working tree set by hand
+    'git --work-tree=docs checkout -- a.md',
+    'git --work-tree docs checkout HEAD -- a.md',
+    'git --git-dir .git status',
+    'git --git-dir=.git log --oneline',
+  ]);
+  passAll([
+    'git -C . status',
+    'git -C docs log --oneline -3',
+    'git -C docs checkout -- ../README.md',
+    'env -C docs ls ../CLAUDE.md',
+    'env -C docs node script.mjs',
+    // "C" inside the value of another option is not a folder change
+    'env -uCI node script.mjs && git diff --stat',
+    'sudo -D docs ls',
+  ]);
+});
+
+describe('deferred 3: after "--", git diff takes every word as a path', opts, () => {
+  denyAll([
+    'git diff -- -x/../../notes.txt package.json',
+    'git diff -- package.json -/../../etc/hostname',
+    'git diff --stat -- --x/../../a.txt b.txt',
+  ]);
+  passAll([
+    'git diff -- -notes.txt',
+    'git diff -- -x/../docs/a.md package.json',
+    'git diff --stat main -- docs',
+  ]);
+});
+
+describe('deferred 4: git diff from inside a git folder is denied', opts, () => {
+  // A folder that git would take as a repository of its own: it holds HEAD.
+  const mirror = path.join(project, 'vendor', 'mirror');
+  fs.mkdirSync(path.join(mirror, 'refs'), { recursive: true });
+  fs.writeFileSync(path.join(mirror, 'HEAD'), 'ref: refs/heads/main\n');
+  // A repository inside the project whose top folder also holds a HEAD file.
+  const nested = path.join(project, 'nested');
+  fs.mkdirSync(path.join(nested, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(nested, 'HEAD'), 'notes\n');
+
+  for (const [cwd, command] of [
+    [path.join(project, '.git'), 'git diff .. ../docs'],
+    [path.join(project, '.git'), 'git diff'],
+    [path.join(project, '.git', 'hooks'), 'git diff ../.. ../../docs'],
+    [path.join(project, '.GIT'), 'git diff .. ../docs'],
+    [mirror, 'git diff . ../../docs'],
+    [path.join(mirror, 'refs'), 'git diff ../../../docs ../../../src'],
+  ]) {
+    test(`denied in ${path.relative(project, cwd)}: ${command}`, async () =>
+      assertDeny(await run({ ...bash(command), cwd })));
+  }
+  for (const [cwd, command] of [
+    [path.join(project, 'docs'), 'git diff -- a.md'],
+    [path.join(project, '.github'), 'git diff -- workflows'],
+    [path.join(project, 'vendor'), 'git diff -- mirror'],
+    [nested, 'git diff -- a.txt'],
+  ]) {
+    test(`passes in ${path.relative(project, cwd)}: ${command}`, async () =>
+      assertPass(await run({ ...bash(command), cwd })));
+  }
+});
+
 describe('Bash: rm that is not recursive but disguised asks', opts, () => {
   for (const command of [
     '/bin/rm one-file.txt',

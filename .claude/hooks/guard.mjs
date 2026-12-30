@@ -32,6 +32,8 @@ const REASON = {
   gitOutput: 'guard: git --output is blocked; redirect the output instead',
   gitOutside:
     'guard: git diff must be run plainly, on paths inside the repository: no wrapper, no GIT_ variable, no option before "diff"',
+  gitElsewhere:
+    'guard: git with --git-dir or --work-tree needs your approval: where it reads and writes cannot be checked',
   secretPattern:
     'guard: a pattern with a [[:class:]] or an unclosed "[" cannot be checked against .env and .dev.vars names',
   comment: 'guard: a "#" inside (( )) or [[ ]] cannot be checked',
@@ -590,11 +592,13 @@ const WRAPPER_VALUES = {
   stdbuf: ['-i', '-o', '-e', '--input', '--output', '--error'],
   setsid: [],
   ionice: ['-c', '-n', '-p', '--class', '--classdata', '--pid'],
-  sudo: ['-u', '-g', '-h', '-p', '-C', '-r', '-t', '-T', '-U', '-D', '-R', '--user', '--group', '--host', '--prompt', '--chdir', '--role', '--type', '--other-user', '--close-from'],
+  sudo: ['-u', '-g', '-h', '-p', '-C', '-r', '-t', '-T', '-U', '-D', '-R', '--user', '--group', '--host', '--prompt', '--chdir', '--chroot', '--role', '--type', '--other-user', '--close-from'],
   doas: ['-u', '-C'],
   builtin: [],
   nohup: [],
 };
+// sudo's short options that take a value, apart from -D and -R.
+const SUDO_VALUED = 'ughpCrtTU';
 
 const baseName = (text) => text.slice(text.lastIndexOf('/') + 1);
 const isOption = (text) => text.startsWith('-') && text.length > 1;
@@ -622,6 +626,36 @@ function skipOptions(args, withValue) {
     i += withValue.includes(t) ? 2 : 1;
   }
   return i;
+}
+
+// The folder that an option such as `env -C` or `sudo -D` moves the command
+// to, as a word. Null when args[k] is no such option. Forms: -C DIR, -CDIR,
+// inside a cluster (-iC DIR), --chdir DIR, --chdir=DIR and short forms of the
+// long name. `valued`: the other short options that take a value; one of them
+// ends a cluster.
+function folderOption(args, k, short, long, valued) {
+  const t = args[k].text;
+  let glued = null;
+  if (t.startsWith('--')) {
+    const eq = t.indexOf('=');
+    if (!abbreviates(eq === -1 ? t : t.slice(0, eq), long, 3)) return null;
+    if (eq !== -1) glued = t.slice(eq + 1);
+  } else {
+    if (!isOption(t)) return null;
+    let at = 1;
+    while (at < t.length && t[at] !== short && !valued.includes(t[at])) at++;
+    if (t[at] !== short) return null;
+    if (at < t.length - 1) glued = t.slice(at + 1);
+  }
+  if (glued !== null) return { ...args[k], text: glued };
+  return args[k + 1] ?? { text: '', exp: false };
+}
+
+// A folder change through an option is treated like `cd`: it asks when the
+// folder is a safety folder, and after it a relative path cannot be placed.
+function folderMoved(folder, state) {
+  if (safetyTouch(folder, state) === 'inside') ask(state, REASON.safetyBash);
+  state.cwdMoved = true;
 }
 
 function checkScript(src, state, depth, disguised) {
@@ -731,6 +765,17 @@ function checkCommand(allWords, ctx, state) {
     const rest = args.slice(skipOptions(args, WRAPPER_VALUES.timeout));
     return checkCommand(rest.slice(1), inner, state); // rest[0] is the duration
   }
+  if (name === 'sudo') {
+    // -D and --chdir run the command in another folder, -R and --chroot under
+    // another root.
+    for (let k = 0; k < args.length && isOption(args[k].text) && args[k].text !== '--'; k++) {
+      const folder =
+        folderOption(args, k, 'D', '--chdir', `${SUDO_VALUED}R`) ??
+        folderOption(args, k, 'R', '--chroot', `${SUDO_VALUED}D`);
+      if (folder) folderMoved(folder, state);
+      if (WRAPPER_VALUES.sudo.includes(args[k].text)) k++;
+    }
+  }
   if (Object.hasOwn(WRAPPER_VALUES, name))
     return checkCommand(args.slice(skipOptions(args, WRAPPER_VALUES[name])), inner, state);
   if (SHELLS.has(name)) return checkShell(args, ctx, state);
@@ -800,16 +845,21 @@ const GIT_OUTPUT = /^--out(p(ut?)?)?(=|$)/;
 const GIT_VARIABLE = /(^|[^A-Za-z0-9_])GIT_[A-Z]/;
 
 // `git diff` compares any two files, tracked or not, without --no-index when a
-// path points outside the repository or when git runs outside one. So the
-// repository git finds from the working folder must be in the project, and
-// every path must stay inside that repository. A word with a variable in it
-// cannot be placed and counts as outside.
+// path points outside the repository or when git runs outside one, and inside
+// a .git folder counts as outside. So the repository git finds from the
+// working folder must be in the project, the working folder must not be in a
+// git folder, and every path must stay inside that repository. A word with a
+// variable in it cannot be placed and counts as outside. Before the first
+// "--" a word that starts with "-" is an option; after it every word is a path.
 function diffLeavesRepo(rest, state) {
   if (state.cwdMoved) return true;
   const top = repoTop(state.cwd);
   if (top === null || !insideProject(top)) return true;
-  return rest.some((a) => {
-    if (a.text.startsWith('-')) return false;
+  if (inGitFolder(state.cwd, top)) return true;
+  const dashDash = rest.findIndex((a) => a.text === '--');
+  return rest.some((a, k) => {
+    if (k === dashDash) return false;
+    if (a.text.startsWith('-') && (dashDash === -1 || k < dashDash)) return false;
     const expanded = a.exp ? null : expandTilde(a.text, state.cwd);
     return expanded === null || !isWithin(top, path.resolve(state.cwd, expanded));
   });
@@ -820,6 +870,10 @@ function checkGit(args, ctx, state) {
   for (; i < args.length; i++) {
     const t = args[i].text;
     if (/^-c/.test(t) || t.startsWith('--config-env')) return deny(state, REASON.gitConfig);
+    if (t === '-C') folderMoved(args[i + 1] ?? { text: '', exp: false }, state);
+    // With the repository or the working tree set by hand, where the command
+    // reads and writes is not worked out.
+    if (/^--(git-dir|work-tree)(=|$)/.test(t)) ask(state, REASON.gitElsewhere);
     if (GIT_GLOBAL_VALUES.includes(t)) i++;
     else if (!t.startsWith('-')) break;
   }
@@ -1027,9 +1081,13 @@ function checkEnv(args, inner, state) {
     }
     if (t.startsWith('--split-string=')) return checkScript(t.slice(15), state, inner.depth + 1, true);
     if (t.startsWith('-S')) return checkScript(t.slice(2), state, inner.depth + 1, true);
-    // -C DIR, -CDIR, --chdir=DIR and its short forms down to --c
-    if (/^-C/.test(t) || abbreviates(t.split('=')[0], '--chdir', 3)) state.cwdMoved = true;
-    if (['-u', '--unset', '-C', '--chdir'].includes(t)) {
+    const folder = folderOption(args, i, 'C', '--chdir', 'uS');
+    if (folder) {
+      folderMoved(folder, state);
+      if (folder === args[i + 1]) i++;
+      continue;
+    }
+    if (['-u', '--unset'].includes(t)) {
       i++;
       continue;
     }
@@ -1178,6 +1236,23 @@ function repoTop(cwd) {
   }
 }
 
+// True when git, run in `cwd`, would not take `top` as its working tree: the
+// folder is inside a .git folder, or a folder on the way up to `top` holds a
+// HEAD entry and so may be a repository of its own. `top` is not looked at:
+// there git finds the .git entry first.
+function inGitFolder(cwd, top) {
+  for (let dir = realish(cwd); dir !== top; dir = path.dirname(dir)) {
+    if (path.basename(dir).toLowerCase() === '.git') return true;
+    try {
+      fs.statSync(path.join(dir, 'HEAD'));
+      return true;
+    } catch {
+      if (path.dirname(dir) === dir) return true; // never reached `top`: cannot tell
+    }
+  }
+  return false;
+}
+
 function isSafetyPath(p) {
   return projectRoots().some((root) => {
     const rel = path.relative(root, p);
@@ -1313,12 +1388,32 @@ function safetyRelation(text, cwd) {
   return above ? 'above' : null;
 }
 
+// A variable or substitution, as the parser leaves it in a word's text.
+const EXPANSION = /\$\{[^}]*\}|\$\[[^\]]*\]|\$\(\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]/g;
+const UNKNOWN = '\u0001'; // stands in for one
+
+// For a word that cannot be placed: true when one of its parts, read as a
+// file name pattern, could match a safety name. A variable counts as "*". A
+// part that is nothing but a variable is skipped: it is a folder the hook
+// cannot know, and counting it would ask on every variable.
+function couldNameSafety(text) {
+  const marked = text.replace(EXPANSION, UNKNOWN);
+  if (/[\s'"();,]/.test(marked)) return false; // code or prose, not a path
+  return marked.split(/[/=]/).some((piece) => {
+    if (piece.replaceAll(UNKNOWN, '') === '') return false;
+    const pattern = piece.replace(/\u0001+/g, '*');
+    return BASH_SAFETY.some(([name]) => segmentMatches(pattern, name));
+  });
+}
+
 // Whether one word of a command may point at the safety setup.
 function safetyTouch(word, state) {
   const text = word.text;
   const codeLike = word.exp || /[\s'"();,]/.test(text);
   const unknownHome = expandTilde(text, state.cwd) === null; // ~-/x, ~other/x
-  if ((codeLike || state.cwdMoved || unknownHome) && SAFETY_MENTION.test(text)) return 'inside';
+  // Such a word cannot be resolved to a path, so it is matched by name.
+  if (codeLike || state.cwdMoved || unknownHome)
+    if (SAFETY_MENTION.test(text) || couldNameSafety(text)) return 'inside';
   if (codeLike) return null;
   const value = text.includes('=') ? text.slice(text.indexOf('=') + 1) : ''; // of=FILE, --out=FILE
   return safetyRelation(text, state.cwd) ?? safetyRelation(value, state.cwd);
