@@ -21,11 +21,11 @@ Read `docs/design/v1.md` (the plan) and `DESIGN.md` (look and feel) before build
 ## Commands (use the npm scripts; raw `npx` asks for approval)
 - Install: `npm install` (asks first)
 - Dev: `npm run dev` (fake data + local-only Access skip via `.dev.vars`)
-- Typecheck: `npm run typecheck`
-- Tests: `npm test`
-- Run npm test, npm run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
+- Typecheck: `node --run typecheck` (no npm needed)
+- Tests: `node --run test` (no npm needed; installs still go through npm and Safe Chain)
+- Run node --run test, node --run typecheck and git diff/status/log as plain commands, with no pipes, redirects or --no-pager, so the allowlist matches.
 - Run git from the repo folder; never use git -C.
-- `npm test` and `npm run typecheck` run inside the sandbox. The test pool takes its settings from `test/pool-options.ts` and reads no `.dev.vars`; when `wrangler.jsonc` changes, change that file too (`test/config-drift.test.ts` fails otherwise). `npm run dev` runs outside the sandbox.
+- `node --run test` and `node --run typecheck` run inside the sandbox. The test pool takes its settings from `test/pool-options.ts` and reads no `.dev.vars`; when `wrangler.jsonc` changes, change that file too (`test/config-drift.test.ts` fails otherwise). `npm run dev` runs outside the sandbox.
 - `git diff`, `git push`, `gh`, branch delete and a true `git status` run outside the sandbox.
 - The guard hook denies `--no-index` and `--output` on git. It allows `git diff` only as a plain command on paths inside the repo: no wrapper (`env`, `xargs`, `bash -c`, `timeout`), no option before `diff`, no `GIT_` variable. Save a diff with a redirect.
 - The guard hook denies any Bash command that names `.env*` or `.dev.vars`, also inside a `-m` message, and any pattern it cannot read (`[[:class:]]`, an unclosed `[`). Put such text in a `cat` heredoc that makes a `-m`, `--body` or `--title` value, or in a file (`-F`, `--body-file`), and search for those names with the Grep tool.
