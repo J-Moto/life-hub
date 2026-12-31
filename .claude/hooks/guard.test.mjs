@@ -1318,6 +1318,106 @@ describe('deferred 4: git diff from inside a git folder is denied', opts, () => 
   }
 });
 
+// Findings from the review of the deferred fixes.
+describe('deferred review 1: options of env and sudo are read letter by letter', opts, () => {
+  denyAll([
+    // the letter after -a is its value, and the next word is the command
+    'env -aC rm -rf build',
+    'env -aC git push --force',
+    // -S inside a cluster: its value is a script
+    'env -iS "rm -rf build"',
+    'env -vS "git push --force"',
+    'env -iu NAME -S "rm -rf build"',
+    // a letter env does not have
+    'env -x node script.mjs',
+  ]);
+  askAll([
+    // a folder option behind an option whose value is the next word
+    'env -iu NAME -C docs sed -i s/a/b/ ../CLAUDE.md',
+    'env -a name -C docs sed -i s/a/b/ ../CLAUDE.md',
+    'sudo -nu root -D docs sed -i s/a/b/ ../CLAUDE.md',
+    'sudo --command-timeout 5 -D docs sed -i s/a/b/ ../CLAUDE.md',
+    'sudo --us root -D docs sed -i s/a/b/ ../CLAUDE.md',
+  ]);
+  passAll([
+    'env -i node script.mjs',
+    'env -iv node script.mjs',
+    'env -a name node script.mjs',
+    'env -iu CI node script.mjs && git diff --stat',
+    'sudo -n ls docs',
+  ]);
+});
+
+describe('deferred review 1: a long option of env must be an exact known spelling', opts, () => {
+  denyAll([
+    // shortened spellings
+    'env --split="rm -rf build"',
+    'env --split-s "git push --force"',
+    'env --uns NAME node script.mjs',
+    'env --chd=docs node script.mjs',
+    'env --ignore-env node script.mjs',
+    // not an env option, or a value where env takes none
+    'env --frobnicate node script.mjs',
+    'env --null=1 node script.mjs',
+  ]);
+  askAll(['env --chdir docs sed -i s/a/b/ ../CLAUDE.md']);
+  passAll([
+    'env --ignore-environment node script.mjs',
+    'env --debug node script.mjs',
+    'env --unset=CI node script.mjs',
+    'env --unset CI node script.mjs && git diff --stat',
+    'env --argv0=name node script.mjs',
+    'env --ignore-signal=PIPE node script.mjs',
+    'env --version',
+  ]);
+});
+
+describe('deferred review 2: a [...] with a comma, quote or space inside is still a pattern', opts, () => {
+  askAll([
+    'echo x > CLAUDE.m[d,]',
+    'echo x > CLAUDE.m["d "]',
+    'cp /dev/null .npmr[c,]',
+    'sed -i s/a/b/ "$PWD"/CLAUDE.m[d,]',
+    'cd docs && sed -i s/a/b/ ../CLAUDE.m[d,]',
+  ]);
+  passAll([
+    'echo x > notes[1,2].txt',
+    'sed -i s/a/b/ src/a[b,].ts',
+    'node -e "console.log([1, 2])"',
+  ]);
+});
+
+describe('deferred review 3: git diff with a variable in any word is denied', opts, () => {
+  denyAll([
+    'git diff --$Z -x/../../notes.txt package.json',
+    'git diff -$X',
+    'git diff --out$X',
+    'git diff --stat$X -- docs',
+  ]);
+  passAll(['git log --oneline -$N', 'git diff --stat -- docs']);
+});
+
+describe('deferred review 4: git subcommands that run other commands ask', opts, () => {
+  askAll([
+    'git rebase --exec "node --run test" main',
+    'git rebase --exec="node --run test" main',
+    'git rebase --ex "node --run test" main',
+    'git rebase -x "node --run test" main',
+    'git rebase -ix "node --run test" main',
+    'git bisect run node --run test',
+    'git submodule foreach git status',
+    'git submodule --quiet foreach --recursive git status',
+  ]);
+  passAll([
+    'git rebase main',
+    'git rebase --continue',
+    'git bisect start',
+    'git bisect good',
+    'git submodule status',
+    'git submodule update --init',
+  ]);
+});
+
 describe('Bash: rm that is not recursive but disguised asks', opts, () => {
   for (const command of [
     '/bin/rm one-file.txt',
