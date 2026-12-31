@@ -32,6 +32,10 @@ const REASON = {
   gitOutput: 'guard: git --output is blocked; redirect the output instead',
   gitOutside:
     'guard: git diff must be run plainly, on paths inside the repository: no wrapper, no GIT_ variable, no option before "diff"',
+  gitElsewhere:
+    'guard: git with --git-dir or --work-tree needs your approval: where it reads and writes cannot be checked',
+  gitRuns:
+    'guard: git runs the commands given to rebase --exec, bisect run and submodule foreach itself; they are not checked and need your approval',
   secretPattern:
     'guard: a pattern with a [[:class:]] or an unclosed "[" cannot be checked against .env and .dev.vars names',
   comment: 'guard: a "#" inside (( )) or [[ ]] cannot be checked',
@@ -41,6 +45,9 @@ const REASON = {
   npmForm: 'guard: npm options before the subcommand or script name cannot be checked',
   shims: 'guard: the Safe Chain shims for npm and npx are missing',
   unknownCommand: 'guard: the command name is not plain text, so it cannot be checked',
+  envOption: 'guard: an env option the hook does not know, or a shortened spelling of one, cannot be checked',
+  envSplit:
+    'guard: env -S and --split-string are blocked: env reads the string as its own options and words; write the command out plainly',
   brace: 'guard: brace expansion cannot be checked; write the words out',
   shellStdin: 'guard: a shell reading its commands from stdin cannot be checked',
   runsString: 'guard: a command that runs a string or stdin as a script cannot be checked',
@@ -590,11 +597,22 @@ const WRAPPER_VALUES = {
   stdbuf: ['-i', '-o', '-e', '--input', '--output', '--error'],
   setsid: [],
   ionice: ['-c', '-n', '-p', '--class', '--classdata', '--pid'],
-  sudo: ['-u', '-g', '-h', '-p', '-C', '-r', '-t', '-T', '-U', '-D', '-R', '--user', '--group', '--host', '--prompt', '--chdir', '--role', '--type', '--other-user', '--close-from'],
+  sudo: ['-u', '-g', '-h', '-p', '-C', '-r', '-t', '-T', '-U', '-D', '-R', '--user', '--group', '--host', '--prompt', '--chdir', '--chroot', '--role', '--type', '--other-user', '--close-from', '--command-timeout'],
   doas: ['-u', '-C'],
   builtin: [],
   nohup: [],
 };
+// sudo's short options: those that take no value, and those that take one.
+const SUDO_FLAGS = 'AbBEeHiKklNnPSsVv';
+const SUDO_VALUED = 'CDghpRrTtUu';
+// The same for env. -a is --argv0 in newer versions.
+const ENV_FLAGS = 'i0v';
+const ENV_VALUED = 'uCSa';
+// env's long options: with no value, with a value (--name VALUE or
+// --name=VALUE), and with a value only as --name=VALUE.
+const ENV_LONG_FLAGS = ['--ignore-environment', '--null', '--debug', '--list-signal-handling', '--help', '--version'];
+const ENV_LONG_VALUED = ['--unset', '--chdir', '--split-string', '--argv0'];
+const ENV_LONG_SIGNAL = ['--block-signal', '--default-signal', '--ignore-signal'];
 
 const baseName = (text) => text.slice(text.lastIndexOf('/') + 1);
 const isOption = (text) => text.startsWith('-') && text.length > 1;
@@ -622,6 +640,69 @@ function skipOptions(args, withValue) {
     i += withValue.includes(t) ? 2 : 1;
   }
   return i;
+}
+
+const NO_WORD = { text: '', exp: false };
+
+// Reads args[k] as a word of short options, such as -i, -iC or -uNAME.
+// `flags`: the letters that take no value. `valued`: the letters that take
+// one; such a letter ends the word, and its value is the rest of the word or
+// the next word. Returns null for a letter in neither list. Otherwise
+// `letter` is the valued letter (undefined when there is none), `value` its
+// value as a word, and `next` says the value was the next word.
+function shortOptions(args, k, flags, valued) {
+  const t = args[k].text;
+  for (let at = 1; at < t.length; at++) {
+    if (valued.includes(t[at])) {
+      const next = at === t.length - 1;
+      const value = next ? (args[k + 1] ?? NO_WORD) : { ...args[k], text: t.slice(at + 1) };
+      return { letter: t[at], value, next };
+    }
+    if (!flags.includes(t[at])) return null;
+  }
+  return {};
+}
+
+// The value of the long option `long` when args[k] is that option or a short
+// form of its name: --chdir DIR, --chdir=DIR, --chd=DIR. Null when it is not.
+function longOption(args, k, long) {
+  const t = args[k].text;
+  const eq = t.indexOf('=');
+  if (!abbreviates(eq === -1 ? t : t.slice(0, eq), long, 3)) return null;
+  if (eq === -1) return { value: args[k + 1] ?? NO_WORD, next: true };
+  return { value: { ...args[k], text: t.slice(eq + 1) }, next: false };
+}
+
+// A folder change through an option is treated like `cd`: it asks when the
+// folder is a safety folder, and after it a relative path cannot be placed.
+function folderMoved(folder, state) {
+  if (safetyTouch(folder, state) === 'inside') ask(state, REASON.safetyBash);
+  state.cwdMoved = true;
+}
+
+// sudo -D and --chdir run the command in another folder, -R and --chroot
+// under another root. An option the hook cannot read may be one of them or
+// may take the next word as its value, so it counts as a folder change too.
+function sudoFolder(args, state) {
+  for (let k = 0; k < args.length; k++) {
+    const t = args[k].text;
+    if (t === '--' || !isOption(t)) return;
+    if (t.startsWith('--')) {
+      const folder = longOption(args, k, '--chdir') ?? longOption(args, k, '--chroot');
+      if (folder) {
+        folderMoved(folder.value, state);
+        if (folder.next) k++;
+      } else if (WRAPPER_VALUES.sudo.includes(t)) k++;
+      else if (!t.includes('=')) state.cwdMoved = true;
+      continue;
+    }
+    const short = shortOptions(args, k, SUDO_FLAGS, SUDO_VALUED);
+    if (short === null) state.cwdMoved = true;
+    else if (short.letter !== undefined) {
+      if ('DR'.includes(short.letter)) folderMoved(short.value, state);
+      if (short.next) k++;
+    }
+  }
 }
 
 function checkScript(src, state, depth, disguised) {
@@ -731,6 +812,7 @@ function checkCommand(allWords, ctx, state) {
     const rest = args.slice(skipOptions(args, WRAPPER_VALUES.timeout));
     return checkCommand(rest.slice(1), inner, state); // rest[0] is the duration
   }
+  if (name === 'sudo') sudoFolder(args, state);
   if (Object.hasOwn(WRAPPER_VALUES, name))
     return checkCommand(args.slice(skipOptions(args, WRAPPER_VALUES[name])), inner, state);
   if (SHELLS.has(name)) return checkShell(args, ctx, state);
@@ -800,16 +882,23 @@ const GIT_OUTPUT = /^--out(p(ut?)?)?(=|$)/;
 const GIT_VARIABLE = /(^|[^A-Za-z0-9_])GIT_[A-Z]/;
 
 // `git diff` compares any two files, tracked or not, without --no-index when a
-// path points outside the repository or when git runs outside one. So the
-// repository git finds from the working folder must be in the project, and
-// every path must stay inside that repository. A word with a variable in it
-// cannot be placed and counts as outside.
+// path points outside the repository or when git runs outside one, and inside
+// a .git folder counts as outside. So the repository git finds from the
+// working folder must be in the project, the working folder must not be in a
+// git folder, and every path must stay inside that repository. A word with a
+// variable in it cannot be placed and counts as outside. Before the first
+// "--" a word that starts with "-" is an option; after it every word is a path.
 function diffLeavesRepo(rest, state) {
   if (state.cwdMoved) return true;
+  // A variable can turn into "--", an option or any number of paths.
+  if (rest.some((a) => a.exp)) return true;
   const top = repoTop(state.cwd);
   if (top === null || !insideProject(top)) return true;
-  return rest.some((a) => {
-    if (a.text.startsWith('-')) return false;
+  if (inGitFolder(state.cwd, top)) return true;
+  const dashDash = rest.findIndex((a) => a.text === '--');
+  return rest.some((a, k) => {
+    if (k === dashDash) return false;
+    if (a.text.startsWith('-') && (dashDash === -1 || k < dashDash)) return false;
     const expanded = a.exp ? null : expandTilde(a.text, state.cwd);
     return expanded === null || !isWithin(top, path.resolve(state.cwd, expanded));
   });
@@ -820,6 +909,10 @@ function checkGit(args, ctx, state) {
   for (; i < args.length; i++) {
     const t = args[i].text;
     if (/^-c/.test(t) || t.startsWith('--config-env')) return deny(state, REASON.gitConfig);
+    if (t === '-C') folderMoved(args[i + 1] ?? { text: '', exp: false }, state);
+    // With the repository or the working tree set by hand, where the command
+    // reads and writes is not worked out.
+    if (/^--(git-dir|work-tree)(=|$)/.test(t)) ask(state, REASON.gitElsewhere);
     if (GIT_GLOBAL_VALUES.includes(t)) i++;
     else if (!t.startsWith('-')) break;
   }
@@ -848,6 +941,15 @@ function checkGit(args, ctx, state) {
       return deny(state, REASON.gitOutside);
   }
   if (['commit', 'tag', 'merge'].includes(sub.text)) markMessages(rest, ['-m', '--message']);
+
+  // git itself runs the words given to these as commands. The hook does not
+  // read them, so it asks.
+  const runsCommands =
+    (sub.text === 'rebase' &&
+      options.some((a) => abbreviates(a.text.split('=')[0], '--exec', 4) || /^-[^-]*x/.test(a.text))) ||
+    (sub.text === 'bisect' && rest[0]?.text === 'run') ||
+    (sub.text === 'submodule' && rest.some((a) => a.text === 'foreach'));
+  if (runsCommands) ask(state, REASON.gitRuns);
 
   // `git apply` writes whatever files the patch names. Other subcommands that
   // are not known to leave the working tree alone ask when given a safety path.
@@ -1021,19 +1123,32 @@ function checkEnv(args, inner, state) {
       i++;
       break;
     }
-    if (t === '-S' || t === '--split-string') {
-      if (args[i + 1]) checkScript(args[i + 1].text, state, inner.depth + 1, true);
-      return;
-    }
-    if (t.startsWith('--split-string=')) return checkScript(t.slice(15), state, inner.depth + 1, true);
-    if (t.startsWith('-S')) return checkScript(t.slice(2), state, inner.depth + 1, true);
-    // -C DIR, -CDIR, --chdir=DIR and its short forms down to --c
-    if (/^-C/.test(t) || abbreviates(t.split('=')[0], '--chdir', 3)) state.cwdMoved = true;
-    if (['-u', '--unset', '-C', '--chdir'].includes(t)) {
-      i++;
+    if (t.startsWith('--')) {
+      // Only exact spellings: env also takes any short form of a long name
+      // (--split for --split-string), and the hook does not guess which.
+      const eq = t.indexOf('=');
+      const long = eq === -1 ? t : t.slice(0, eq);
+      if (ENV_LONG_VALUED.includes(long)) {
+        // --chdir DIR or --chdir=DIR
+        const value = eq === -1 ? (args[i + 1] ?? NO_WORD) : { ...args[i], text: t.slice(eq + 1) };
+        if (long === '--split-string') return deny(state, REASON.envSplit);
+        if (long === '--chdir') folderMoved(value, state);
+        if (eq === -1) i++;
+      } else if (!ENV_LONG_SIGNAL.includes(long) && !(ENV_LONG_FLAGS.includes(long) && eq === -1))
+        return deny(state, REASON.envOption);
       continue;
     }
-    if (t.startsWith('-')) continue;
+    if (isOption(t)) {
+      // -i, -iC DIR, -uNAME: a value is the rest of the word or the next word.
+      // After a letter env does not have, nothing can be read.
+      const short = shortOptions(args, i, ENV_FLAGS, ENV_VALUED);
+      if (short === null) return deny(state, REASON.envOption);
+      if (short.letter === 'S') return deny(state, REASON.envSplit);
+      if (short.letter === 'C') folderMoved(short.value, state);
+      if (short.next) i++;
+      continue;
+    }
+    if (t === '-') continue; // a lone "-" is -i
     const m = ASSIGNMENT.exec(t);
     if (!m) break;
     noteAssignment(m[1], state);
@@ -1178,6 +1293,24 @@ function repoTop(cwd) {
   }
 }
 
+// True when git, run in `cwd`, would not take `top` as its working tree: the
+// folder is inside a .git folder, or a folder on the way up to `top` holds a
+// HEAD entry and so may be a repository of its own. `top` is not looked at:
+// there git finds the .git entry first.
+function inGitFolder(cwd, top) {
+  for (let dir = realish(cwd); dir !== top; dir = path.dirname(dir)) {
+    if (path.basename(dir).toLowerCase() === '.git') return true;
+    try {
+      // lstat: git also takes a HEAD that is a symlink to a missing ref.
+      fs.lstatSync(path.join(dir, 'HEAD'));
+      return true;
+    } catch {
+      if (path.dirname(dir) === dir) return true; // never reached `top`: cannot tell
+    }
+  }
+  return false;
+}
+
 function isSafetyPath(p) {
   return projectRoots().some((root) => {
     const rel = path.relative(root, p);
@@ -1313,12 +1446,52 @@ function safetyRelation(text, cwd) {
   return above ? 'above' : null;
 }
 
+// With one of these in it, a word is taken as code or prose, not as a path.
+const CODE_CHARS = /[\s'"();,]/;
+// A variable or substitution, as the parser leaves it in a word's text.
+const EXPANSION = /\$\{[^}]*\}|\$\[[^\]]*\]|\$\(\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]/g;
+const UNKNOWN = '\u0001'; // stands in for one
+
+// For a word that cannot be placed: true when one of its parts, read as a
+// file name pattern, could match a safety name. A variable counts as "*". A
+// part that is nothing but a variable is skipped: it is a folder the hook
+// cannot know, and counting it would ask on every variable.
+function couldNameSafety(text) {
+  const marked = text.replace(EXPANSION, UNKNOWN);
+  if (CODE_CHARS.test(marked)) return false; // code or prose, not a path
+  return marked.split(/[/=]/).some((piece) => {
+    if (piece.replaceAll(UNKNOWN, '') === '') return false;
+    const pattern = piece.replace(/\u0001+/g, '*');
+    return BASH_SAFETY.some(([name]) => segmentMatches(pattern, name));
+  });
+}
+
+// A closed [...] of a pattern stands for one character. When it holds a
+// character that otherwise marks code, it is read as "?", which matches at
+// least as much, so the word is still taken as a pattern.
+function bracketsAsAny(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const close = text[i] === '[' ? bracketEnd(text, i) : -1;
+    const region = close === -1 ? '' : text.slice(i, close + 1);
+    if (region !== '' && !region.includes('/') && CODE_CHARS.test(region)) {
+      out += '?';
+      i = close;
+    } else out += text[i];
+  }
+  return out;
+}
+
 // Whether one word of a command may point at the safety setup.
 function safetyTouch(word, state) {
-  const text = word.text;
-  const codeLike = word.exp || /[\s'"();,]/.test(text);
-  const unknownHome = expandTilde(text, state.cwd) === null; // ~-/x, ~other/x
-  if ((codeLike || state.cwdMoved || unknownHome) && SAFETY_MENTION.test(text)) return 'inside';
+  const raw = word.text;
+  // A word that cannot be resolved to a path is matched by name: after a
+  // folder change, or with a home folder the hook cannot know (~-/x, ~other/x).
+  const unplaced = state.cwdMoved || expandTilde(raw, state.cwd) === null;
+  if ((word.exp || CODE_CHARS.test(raw) || unplaced) && SAFETY_MENTION.test(raw)) return 'inside';
+  const text = bracketsAsAny(raw);
+  const codeLike = word.exp || CODE_CHARS.test(text);
+  if ((codeLike || unplaced) && couldNameSafety(text)) return 'inside';
   if (codeLike) return null;
   const value = text.includes('=') ? text.slice(text.indexOf('=') + 1) : ''; // of=FILE, --out=FILE
   return safetyRelation(text, state.cwd) ?? safetyRelation(value, state.cwd);
