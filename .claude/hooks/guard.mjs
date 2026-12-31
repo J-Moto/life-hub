@@ -46,6 +46,8 @@ const REASON = {
   shims: 'guard: the Safe Chain shims for npm and npx are missing',
   unknownCommand: 'guard: the command name is not plain text, so it cannot be checked',
   envOption: 'guard: an env option the hook does not know, or a shortened spelling of one, cannot be checked',
+  envSplit:
+    'guard: env -S and --split-string are blocked: env reads the string as its own options and words; write the command out plainly',
   brace: 'guard: brace expansion cannot be checked; write the words out',
   shellStdin: 'guard: a shell reading its commands from stdin cannot be checked',
   runsString: 'guard: a command that runs a string or stdin as a script cannot be checked',
@@ -1129,7 +1131,7 @@ function checkEnv(args, inner, state) {
       if (ENV_LONG_VALUED.includes(long)) {
         // --chdir DIR or --chdir=DIR
         const value = eq === -1 ? (args[i + 1] ?? NO_WORD) : { ...args[i], text: t.slice(eq + 1) };
-        if (long === '--split-string') return checkScript(value.text, state, inner.depth + 1, true);
+        if (long === '--split-string') return deny(state, REASON.envSplit);
         if (long === '--chdir') folderMoved(value, state);
         if (eq === -1) i++;
       } else if (!ENV_LONG_SIGNAL.includes(long) && !(ENV_LONG_FLAGS.includes(long) && eq === -1))
@@ -1137,11 +1139,11 @@ function checkEnv(args, inner, state) {
       continue;
     }
     if (isOption(t)) {
-      // -i, -iC DIR, -uNAME, -iS "script": a value is the rest of the word or
-      // the next word. After a letter env does not have, nothing can be read.
+      // -i, -iC DIR, -uNAME: a value is the rest of the word or the next word.
+      // After a letter env does not have, nothing can be read.
       const short = shortOptions(args, i, ENV_FLAGS, ENV_VALUED);
       if (short === null) return deny(state, REASON.envOption);
-      if (short.letter === 'S') return checkScript(short.value.text, state, inner.depth + 1, true);
+      if (short.letter === 'S') return deny(state, REASON.envSplit);
       if (short.letter === 'C') folderMoved(short.value, state);
       if (short.next) i++;
       continue;
@@ -1299,7 +1301,8 @@ function inGitFolder(cwd, top) {
   for (let dir = realish(cwd); dir !== top; dir = path.dirname(dir)) {
     if (path.basename(dir).toLowerCase() === '.git') return true;
     try {
-      fs.statSync(path.join(dir, 'HEAD'));
+      // lstat: git also takes a HEAD that is a symlink to a missing ref.
+      fs.lstatSync(path.join(dir, 'HEAD'));
       return true;
     } catch {
       if (path.dirname(dir) === dir) return true; // never reached `top`: cannot tell

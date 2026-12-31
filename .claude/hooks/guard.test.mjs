@@ -1296,7 +1296,13 @@ describe('deferred 4: git diff from inside a git folder is denied', opts, () => 
   fs.mkdirSync(path.join(nested, '.git'), { recursive: true });
   fs.writeFileSync(path.join(nested, 'HEAD'), 'notes\n');
 
+  // The same, with a HEAD that is a symlink to a ref that does not exist.
+  const linked = path.join(project, 'vendor', 'linked');
+  fs.mkdirSync(linked, { recursive: true });
+  fs.symlinkSync('refs/heads/main', path.join(linked, 'HEAD'));
+
   for (const [cwd, command] of [
+    [linked, 'git diff . ../../docs'],
     [path.join(project, '.git'), 'git diff .. ../docs'],
     [path.join(project, '.git'), 'git diff'],
     [path.join(project, '.git', 'hooks'), 'git diff ../.. ../../docs'],
@@ -1370,6 +1376,22 @@ describe('deferred review 1: a long option of env must be an exact known spellin
     'env --ignore-signal=PIPE node script.mjs',
     'env --version',
   ]);
+});
+
+describe('deferred review 1: env with a split string is denied in every spelling', opts, () => {
+  denyAll([
+    'env -S "node script.mjs"',
+    'env -S"node script.mjs"',
+    'env -iS "node script.mjs"',
+    'env --split-string "node script.mjs"',
+    'env --split-string="node script.mjs"',
+    // env reads the string as its own options, and adds the words after it
+    'env -S "-C docs sed -i s/a/b/ ../CLAUDE.md"',
+    'env -S git push --force',
+    'env -S "git push" --force',
+  ]);
+  // "S" as the value of another option is not a split string
+  passAll(['env -uS node script.mjs', 'env -u S node script.mjs']);
 });
 
 describe('deferred review 2: a [...] with a comma, quote or space inside is still a pattern', opts, () => {
